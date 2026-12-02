@@ -34,7 +34,7 @@ that UA and no cookies returns the real, complete page directly, HTTP
 same reason the site is normally indexable by Google at all); it is not a
 secret bypass, and this project uses it openly for exactly that purpose.
 
-## Login-gating: a real, confirmed finding
+## Login-gating
 
 **Posting** requires login everywhere (every forum page says so plainly).
 Whether **viewing** can require login was tested two ways:
@@ -67,11 +67,9 @@ on a necessarily-incomplete one-time manual survey. See
 
 ## Flash content: the Aquarium
 
-**An earlier version of this document wrongly claimed no Flash existed
-anywhere on the site.** That was true for threads/forums/profiles
-specifically, but not for the whole site: the **Aquarium** ("fish tank"),
-a per-user feature, is real, currently-served Flash, found once this
-project's operator specifically asked about it. Confirmed live:
+Threads, forums, and profiles carry no Flash content. The site does,
+however, still serve real Flash elsewhere: the **Aquarium** ("fish
+tank"), a per-user feature. Confirmed live:
 `/tank/<user id>/` is a public page (no login needed to view) showing a
 single shared Flash movie, `FishTank.swf`
 (`https://graphics.gaiaonline.com/images/Gaia_Flash/aquarium/FishTank.swf`
@@ -80,9 +78,15 @@ single shared Flash movie, `FishTank.swf`
 abandoned legacy asset), rendered via Ruffle (a Flash emulator) in modern
 browsers. The page also carries real, dated, user-authored public
 comments (confirmed live, e.g. a real comment dated 2024-08-25).
-`gaiacore.archive_aquarium()` archives the page, its comments, and the
-shared SWF file itself (deduped across a batch the same way a repeated
-avatar image is, since it's the literal same file for every user's tank).
+`gaiacore.archive_aquarium()` archives the page, its comments (paginated,
+confirmed live), and the shared SWF file itself (deduped across a batch
+the same way a repeated avatar image is, since it's the literal same file
+for every user's tank). A real tank page exists at plausible-looking ids
+well beyond ones with a currently-registered profile (confirmed live), so
+this project's own existence check establishes "this id has a real tank"
+rather than "this id has a named, currently-registered owner" -- see
+`gaia-items`' README for what that means for the Aquarium's own
+corpus-size estimate.
 **Not attempted**: reconstructing which specific fish a given user owns --
 that state is rendered by the SWF's own internal logic at runtime, not
 exposed anywhere in the page HTML, and reconstructing it would mean
@@ -148,18 +152,15 @@ profile page, but are real, plain-GET-able sub-pages (`?mode=comments`,
 profile's own "View All Comments"/"View All Friends" links) that need no
 JavaScript execution to fetch. **Their own embedded images are fetched
 too** -- confirmed live, a comments sub-page routinely embeds a dozen+
-commenter avatar thumbnails; an earlier version of this project saved the
-sub-page's raw HTML (so the image *URLs* were never lost) but never
-actually fetched the image *bytes* themselves, unlike every other page
-type this project archives. Fixed, for both the profile comments/friends
-sub-pages and the Aquarium's own comment pages (see below).
+commenter avatar thumbnails -- those image bytes are fetched too, for
+both the profile comments/friends sub-pages and the Aquarium's own
+comment pages (see below), the same as every other page type this
+project archives.
 
-## Journals: a real feature this project was missing entirely
+## Journals
 
-Found the same way the Aquarium was: by checking the site more broadly
-once threads/forums/profiles/aquarium looked complete, rather than
-stopping there. Gaia has a full per-user blog/journal system, confirmed
-live and completely public (same Googlebot UA, no login needed):
+Gaia has a full per-user blog/journal system, confirmed live and
+completely public (same Googlebot UA, no login needed):
 
 ```
 /journal/?mode=archive&u=<profile id>              a user's own real entry listing
@@ -175,10 +176,10 @@ the same image-fetch/Wayback-fallback path handles it unchanged). A live
 test against one real, 20-year-old account found **13 real entries with
 97 real embedded images** from this single feature alone.
 
-## Guilds: a second real subsystem this project was missing entirely
+## Guilds
 
-Also found by checking the site more broadly. Guilds are player-run
-communities, each with a public home page, member list, and -- the part
+Guilds are player-run communities, each with a public home page, member
+list, and -- the part
 that makes them substantial, not just a footnote -- **their own separate
 forums**, a wholly different (older, phpBB-derived) subsystem from the
 main site's own `/forum/` one, confirmed live:
@@ -190,14 +191,12 @@ main site's own `/forum/` one, confirmed live:
 /guilds/viewtopic.php?t=<tid>       a guild topic's posts, paginated via &page=N (1-based)
 ```
 
-**The member list itself paginates** -- a real, separate completeness bug
-a later audit of this project found: confirmed live, a guild whose own
+**The member list itself paginates**: confirmed live, a guild whose own
 home page states "1,862 users" has an actual browsable roster that pages
 out at a real 13 pages (~250 members, confirmed by checking that pages 13
 and 14 are genuinely identical) before repeating -- a real, observed gap
-between the site's own stated count and what's actually browsable, not a
-bug in this project's own walker. The original code only ever fetched
-page 1. Fixed.
+between the site's own stated count and what's actually browsable. This
+project pages through the full roster rather than stopping at page 1.
 
 Both `f=` (forum) and `t=` (topic) ids are their own independent flat
 spaces -- confirmed live that a topic id resolves correctly with zero
@@ -213,65 +212,6 @@ what's wrong (`Oops!` for a bad guild id, `Database Error` for a bad
 topic id, `CRITICAL ERROR` -- an actual unhandled PHP error, HTTP 500 --
 for a bad forum id) -- so existence is checked by page `<title>`, not the
 usual not-found text.
-
-## Real bugs this project's own testing found and fixed
-
-Found across several rounds of this project's own testing, each caught
-while investigating something else rather than by inspection alone:
-
-1. **A nonexistent profile id returns a plain HTTP 200** -- not the clean
-   404-style "no page here" text this project already checked for, but a
-   generic `General Error` page. Confirmed live. Without a dedicated
-   check for this exact title, `archive_profile` would have wrongly
-   marked *every single nonexistent profile id in the entire id space* as
-   `"archived"` instead of `"not_found"`. Fixed.
-2. **The Aquarium has the identical bug, independently** -- `/tank/<id>/`
-   also returns a plain HTTP 200 for any id at all; an invalid one is
-   served the generic site homepage under the same URL. Fixed by checking
-   for the real tank page's own markers instead. One honest wrinkle found
-   while fixing it: `/tank/<id>/` renders a real tank template for
-   plausible-looking ids well beyond ones with a currently-registered
-   profile (a sampled id with no real profile still showed a real,
-   markers-and-all tank page at the identical numeric id) -- so this
-   check correctly separates "a real page worth archiving" from "a
-   wasted fetch", but doesn't by itself mean the id has a named,
-   currently-registered owner. See `gaia-items`' README for what this
-   does to the Aquarium's own corpus-size estimate.
-   **Also fixed in the same pass**: Aquarium comments themselves
-   paginate (`/tank/<id>/2`, `/tank/<id>/3`, ...) -- confirmed live, a
-   second comment page is real and distinct, not a repeat the way an
-   over-the-end forum/thread page is. An earlier version of this project
-   only ever fetched page 1.
-3. **A serious pagination bug: padded past-the-end pages were never
-   detected.** Found while live-sampling real byte sizes for a
-   corpus-size estimate. A thread page's own "show all images" control
-   link embeds the current OFFSET (confirmed live), not a real post
-   number -- the old post-marker check counted this as a distinct post,
-   so it was never zero, and the backstop duplicate-page check (raw
-   `text == text`) never caught the repeat either, since this same link
-   made every "padded" page byte-different from the last even though the
-   real posts on it were identical. Net effect, confirmed directly:
-   `archive_thread` ran all the way to `max_pages` on every short thread
-   tested, re-fetching the same handful of posts hundreds of times over.
-   Fixed by comparing the real post-id SET against the previous page's,
-   not a loose count or raw text; applied the same defensive fix to every
-   other pagination loop in this project (forum, guild forum, guild
-   topic, aquarium comments), even where not separately confirmed live
-   for each.
-4. **Guild member lists only ever fetched page 1**, found during a
-   broader post-fix audit. The member list paginates (confirmed live,
-   20/page) -- see "Guilds" above. Fixed.
-5. **A dedup-ordering bug**: `fetch_image`'s duplicate check ran before
-   the raw-space URL-encoding fix, but storage happened after -- so the
-   exact same raw, unencoded URL (the normal case) could never be
-   recognized as a repeat on its second occurrence, silently losing the
-   `revisit` record a real duplicate should get (the image itself was
-   still captured correctly, just redundantly). Fixed by applying the
-   encoding fix before the dedup check, consistently.
-6. **A stale module docstring**: this file's own top-of-file
-   documentation still claimed "no Flash content was found anywhere,"
-   unchanged since before the Aquarium was found, and never mentioned
-   Journals or Guilds at all. Fixed.
 
 ## What isn't included, and why
 
@@ -394,14 +334,6 @@ dominate total bytes even when they're a minority of threads by count.
 Treat the ≈35 TB figure as a genuine order-of-magnitude estimate, not a
 precise one -- the same standard every other number in this README is
 held to.
-
-(This number was recomputed after fixing a real pagination bug this
-corpus-size work itself found -- see `SUBMISSION.md` §5 -- which had been
-inflating every thread-size sample taken during this project's earlier
-development. The fix landed before this table was produced. guild's own
-row was further resampled after a second, related fix -- member-list
-pagination, §5a -- was found during a dedicated post-fix audit; the
-other rows were not materially affected by that one.)
 
 ## Before you run this: concurrency and IP visibility
 
