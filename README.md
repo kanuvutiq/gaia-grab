@@ -308,7 +308,7 @@ it is marked `archived_partial`, not indistinguishable plain "archived."
 
 ## Corpus size: real, measured estimates for every item type
 
-Every number below is a live, 40-id uniform-random density sample (see
+Item counts: a live, 40-id uniform-random density sample per type (see
 `gaia-items`' README for the full methodology and caveats on each row):
 
 | item type | estimated total |
@@ -321,6 +321,45 @@ Every number below is a live, 40-id uniform-random density sample (see
 | guild forums | ≈ 805,000 |
 | guilds | ≈ 242,000 |
 | forums | ≈ 400 |
+
+**Total bytes**: a live, real byte-size sample (5-10 existing ids per
+type, uniform-random, actual WARC output size measured -- not just the
+item count above) times that type's own count estimate:
+
+| item type | mean bytes/item | **estimated total** |
+|---|---:|---:|
+| thread | ≈ 492 KB | **≈ 26.6 TB** |
+| guild_topic | ≈ 191 KB | **≈ 3.2 TB** |
+| profile | ≈ 90 KB | **≈ 2.1 TB** |
+| journal | ≈ 720 KB | **≈ 1.9 TB** |
+| aquarium | ≈ 24 KB\* | **≈ 0.84 TB**\* |
+| guild_forum | ≈ 65 KB | **≈ 0.05 TB** |
+| guild | ≈ 145 KB | **≈ 0.04 TB** |
+| forum | ≈ 1.6 MB | **≈ 0.0007 TB** |
+| **TOTAL** | | **≈ 35 TB** |
+
+\* aquarium's own per-item isolated measurement is actually ≈224 KB,
+almost entirely the single shared `FishTank.swf` (221,814 bytes,
+confirmed via `Content-Length`) -- but that file is only fetched ONCE per
+real batch (`MULTI_ITEM_SIZE = 10`), with every other item in the same
+batch getting a cheap WARC `revisit` record instead (see `fetch_image`'s
+dedup). The figure above is amortized across a 10-item batch (SWF/10 +
+the item's own real unique content) to reflect the real marginal
+production cost per item, not the artificially-inflated per-item-isolated
+number a naive multiplication would use.
+
+**thread dominates this total (≈77% of it) and carries the most
+uncertainty**: a 10-item sample ranged from 4.9 KB to 1.8 MB (a ~360×
+spread), since real thread length varies enormously and long threads
+dominate total bytes even when they're a minority of threads by count.
+Treat the ≈35 TB figure as a genuine order-of-magnitude estimate, not a
+precise one -- the same standard every other number in this README is
+held to.
+
+(This number was recomputed after fixing a real pagination bug this
+corpus-size work itself found -- see `SUBMISSION.md` §5 -- which had been
+inflating every thread-size sample taken during this project's earlier
+development. The fix landed before this table was produced.)
 
 ## Before you run this: concurrency and IP visibility
 

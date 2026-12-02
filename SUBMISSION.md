@@ -218,10 +218,45 @@ This is explicitly an order-of-magnitude estimate from modest samples,
 stated plainly rather than minimized -- cheap to tighten with a larger
 sample per kind.
 
+### 3a. Total bytes, not just item counts
+
+A second live sample (5-10 EXISTING ids per type, uniform-random, actual
+WARC output byte size measured) times each type's own count estimate
+above:
+
+| item type | mean bytes/item | **estimated total** |
+|---|---:|---:|
+| thread | ≈ 492 KB | **≈ 26.6 TB** |
+| guild_topic | ≈ 191 KB | **≈ 3.2 TB** |
+| profile | ≈ 90 KB | **≈ 2.1 TB** |
+| journal | ≈ 720 KB | **≈ 1.9 TB** |
+| aquarium | ≈ 24 KB\* | **≈ 0.84 TB**\* |
+| guild_forum | ≈ 65 KB | **≈ 0.05 TB** |
+| guild | ≈ 145 KB | **≈ 0.04 TB** |
+| forum | ≈ 1.6 MB | **≈ 0.0007 TB** |
+| **TOTAL** | | **≈ 35 TB** |
+
+\* aquarium's own isolated per-item measurement is ≈224 KB, almost
+entirely the single shared `FishTank.swf` (221,814 bytes, confirmed via
+`Content-Length`) -- but it's only fetched once per real 10-item batch,
+every other item getting a cheap `revisit` record instead (see
+`gaiacore.fetch_image`'s dedup). The figure here is amortized across a
+batch of `MULTI_ITEM_SIZE` (10) to reflect real marginal production cost,
+not the inflated number a naive per-item multiplication would give.
+
+thread dominates this total (≈77% of it) and carries the most real
+uncertainty: the 10-item sample ranged from 4.9 KB to 1.8 MB, a ~360×
+spread, since real thread length varies enormously and a minority of long
+threads can dominate total bytes. This table was produced AFTER fixing
+the pagination bug in §5 below -- producing it is in fact what found that
+bug, since the pre-fix samples were nonsensically large (one naive
+pre-fix calculation implied a total in the hundreds of petabytes, which
+is what prompted investigating why).
+
 ## 4. Test status
 
 ```
-$ python3 tests/test_core.py      # 26 test functions, all pass
+$ python3 tests/test_core.py      # 27 test functions, all pass
 $ python3 tests/test_pipeline.py  # 9 test functions, all pass
 ```
 
@@ -317,6 +352,31 @@ Worth stating plainly, since they directly affected correctness:
 * **Profile/Aquarium comment sub-pages' own embedded images were never
   fetched**, only their HTML (so the image *URLs* were preserved but not
   the actual image *bytes*) -- confirmed live on both. Fixed.
+* **A serious pagination bug: padded past-the-end pages were never
+  detected**, found while live-sampling real byte sizes for §3's own
+  corpus-size estimate. A thread page's own "show all images" control
+  link embeds the current OFFSET (confirmed live, e.g.
+  `.../t.51706750_736/?showImagesAll=1`), not a real post number -- the
+  old post-marker check (a bare `t\.<tid>_\d+` substring match) counted
+  this as if it were a distinct post, so it was never zero, and the
+  backstop duplicate-page check (raw `text == text` comparison) never
+  caught the repeat either, since this same link made every "padded" page
+  byte-different from the last even though the real posts on it were
+  identical. Net effect, confirmed directly: `archive_thread` ran all the
+  way to `max_pages` on every short thread it was ever tested against
+  this round, re-fetching the same handful of posts hundreds of times
+  over -- thread 63749529, treated as a long thread throughout this
+  session's earlier testing and documentation (see the now-superseded
+  wording in earlier commits), is actually a single page. Fixed by
+  comparing the real, precisely-matched post-id SET
+  (`Post: <tid>_<n> created on`) against the previous page's set, rather
+  than a loose substring count or a raw-text comparison; the identical,
+  defensive fix was applied to `archive_forum`, `archive_guild_forum`,
+  `archive_guild_topic`, and `archive_aquarium`'s own pagination too, even
+  where the bug wasn't separately confirmed live for each. Every page-
+  count/size figure this document stated for real threads before this fix
+  was inflated by it; §3's corpus-size table was recomputed after the fix
+  landed, not before.
 
 ## 6. Still open
 
