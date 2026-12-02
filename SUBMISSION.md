@@ -237,7 +237,7 @@ threads can dominate total bytes.
 ## 4. Test status
 
 ```
-$ python3 tests/test_core.py      # 28 test functions, all pass
+$ python3 tests/test_core.py      # 29 test functions, all pass
 $ python3 tests/test_pipeline.py  # 9 test functions, all pass
 ```
 
@@ -293,6 +293,15 @@ are covered by this project's own mocked tests
 (`test_archive_guild_forum_success`, `test_archive_guild_topic_success`,
 `test_archive_guild_topic_not_found`). Stated here plainly rather than
 omitted or glossed over.
+
+**A real bug found and fixed after this round of validation:** a sibling
+project (`newsmth-grab`), while adding the identical outlinks feature
+this project already had, found that `urlsplit()` can raise `ValueError`
+("Invalid IPv6 URL") on some real URL-shaped text instead of just
+finding no hostname -- a previously undiscovered latent crash risk in
+`extract_outlinks()`, present here too (just never triggered by this
+project's own sampled real content, despite its sheer volume). Fixed
+with a `try/except`, with a regression test.
 
 ## 5. Still open
 
