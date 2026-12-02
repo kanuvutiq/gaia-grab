@@ -158,6 +158,51 @@ def test_fetch_image_falls_back_to_wayback_machine():
           "Machine when the live host flatly denies the fetch")
 
 
+def test_fetch_image_dedup_recognizes_a_raw_unencoded_repeat():
+    """A real audit-found bug: the seen_images dedup check used to run
+    BEFORE the raw-space URL-encoding fix, but storage happened after --
+    so the exact same raw, unencoded URL (the normal case; it's extracted
+    identically from the HTML every time it appears) was checked against a
+    dict keyed by the post-encoding form, and could never match. The image
+    still got captured correctly, it just silently never got the
+    `revisit` record a real repeat should -- confirmed here by fetching
+    the SAME raw-with-a-space URL twice and checking a second real fetch
+    did not happen."""
+    calls = []
+
+    def fake_http_request(url, method="GET", **kw):
+        calls.append(url)
+        return _fake_response(200, b"\xff\xd8\xff-jpeg-bytes",
+                              {"Content-Type": "image/jpeg"})
+
+    real = gaiacore.http_request
+    gaiacore.http_request = fake_http_request
+    tmp = tempfile.mkdtemp()
+    seen = {}
+    raw_url = "http://i97.photobucket.com/Formatting Edits/foo.png"
+    # A real WarcWriter, not warc=None: dedup bookkeeping is keyed off the
+    # record id _record() returns, which is always None without a real
+    # warc, so warc=None would trivially (and uninterestingly) never
+    # dedupe anything regardless of this test's own fix.
+    warc_path = os.path.join(tmp, "test.warc.gz")
+    warc = WarcWriter(warc_path, compress="gzip")
+    try:
+        path1 = gaiacore.fetch_image(raw_url, tmp, "first", warc=warc,
+                                     log=lambda *_: None, seen_images=seen)
+        path2 = gaiacore.fetch_image(raw_url, tmp, "second", warc=warc,
+                                     log=lambda *_: None, seen_images=seen)
+    finally:
+        gaiacore.http_request = real
+        warc.close()
+    assert path1 is not None
+    # The second call is a real duplicate and must not trigger a second
+    # live fetch -- only one real HTTP request to the image itself.
+    assert path2 is None
+    assert len(calls) == 1
+    print("test_core: fetch_image recognizes a second occurrence of the "
+          "same raw, unencoded (space-containing) URL as a real duplicate")
+
+
 FAKE_REAL_LOGIN_GATE_PAGE = """<html><head>
 <title>Log In | Gaia Online</title></head><body>
 <h2 class="headline-log-in loginheader"><span>Whoops! You must log in or
@@ -600,6 +645,19 @@ FAKE_GUILD_HOME_PAGE = """<html><head><title>peasant guild (3 users) | Gaia Guil
 <img src="https://graphics.gaiaonline.com/images/guilds/bnr_default.gif" alt="banner" />
 </body></html>"""
 
+def _fake_member_row(gid, uid):
+    return ('<tr class="membership_row even "><td class=\'guild_user_id\'>%s'
+           '</td><td class="guild_username"><a href='
+           '"https://www.gaiaonline.com/profiles/x/%s/">X</a></td></tr>'
+           % (gid, uid))
+
+# Page 1: two real members. Page 2: the SAME two members repeated (Gaia
+# pads a past-the-end page rather than showing it empty -- confirmed live,
+# see the module docstring's note on a real guild's member list pagination).
+FAKE_GUILD_MEMBERS_PAGE_1 = ("<html><body>" + _fake_member_row("1", "501")
+                             + _fake_member_row("2", "502") + "</body></html>")
+FAKE_GUILD_MEMBERS_PAGE_2 = FAKE_GUILD_MEMBERS_PAGE_1
+
 FAKE_GUILD_ROOT_FORUM_PAGE = """<html><head><title>peasant guild | First Page | View Forum | Gaia Online</title></head><body>
 <a href="/guilds/viewforum.php?f=9002">Child Forum</a>
 </body></html>"""
@@ -638,8 +696,10 @@ def test_archive_guild_success():
     def fake_http_request(url, method="GET", **kw):
         if "id.42" in url and "memberlist" not in url:
             return _fake_response(200, FAKE_GUILD_HOME_PAGE)
-        if "memberlist" in url:
-            return _fake_response(200, "<html><body>members</body></html>")
+        if "memberlist/1/" in url:
+            return _fake_response(200, FAKE_GUILD_MEMBERS_PAGE_1)
+        if "memberlist/2/" in url:
+            return _fake_response(200, FAKE_GUILD_MEMBERS_PAGE_2)
         if "f=9001" in url:
             return _fake_response(200, FAKE_GUILD_ROOT_FORUM_PAGE)
         return _fake_response(200, FAKE_GUILD_NOT_FOUND_PAGE)
@@ -660,6 +720,13 @@ def test_archive_guild_success():
     # (9002) discovered on that root forum's own page.
     assert rec["forum_ids"] == ["9001", "9002"]
     assert len(rec["image_paths"]) == 1
+    # A real completeness bug an audit found: the member list paginates
+    # (confirmed live) -- the original code only ever fetched page 1. Page
+    # 2 here is a deliberate exact repeat of page 1 (the real site's own
+    # past-the-end padding behavior), so this also exercises the same
+    # same-ids-as-last-page stop condition used for threads/topics/forums.
+    assert set(rec["member_ids"]) == {"501", "502"}
+    assert rec["member_pages_fetched"] == 1
     print("test_core: archive_guild finds the real root forum id via the "
           "home page's own tab link (not assumed equal to the guild id), "
           "and discovers its child forum ids")
@@ -767,6 +834,7 @@ def main():
     test_extract_about_text()
     test_extract_image_urls_catches_leaked_bbcode()
     test_fetch_image_falls_back_to_wayback_machine()
+    test_fetch_image_dedup_recognizes_a_raw_unencoded_repeat()
     test_detect_login_gate()
     test_archive_thread_login_gate_not_misreported_as_not_found()
     test_extract_tank_comments()

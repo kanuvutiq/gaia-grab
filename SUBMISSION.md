@@ -232,7 +232,7 @@ above:
 | journal | ≈ 720 KB | **≈ 1.9 TB** |
 | aquarium | ≈ 24 KB\* | **≈ 0.84 TB**\* |
 | guild_forum | ≈ 65 KB | **≈ 0.05 TB** |
-| guild | ≈ 145 KB | **≈ 0.04 TB** |
+| guild | ≈ 187 KB | **≈ 0.045 TB** |
 | forum | ≈ 1.6 MB | **≈ 0.0007 TB** |
 | **TOTAL** | | **≈ 35 TB** |
 
@@ -251,12 +251,15 @@ threads can dominate total bytes. This table was produced AFTER fixing
 the pagination bug in §5 below -- producing it is in fact what found that
 bug, since the pre-fix samples were nonsensically large (one naive
 pre-fix calculation implied a total in the hundreds of petabytes, which
-is what prompted investigating why).
+is what prompted investigating why). guild's own row was further
+resampled after §5a's member-list pagination fix (187 KB/guild, up from
+145 KB); the other rows weren't materially affected by that one, and the
+≈35 TB overall total barely moved (guild is a small fraction of it).
 
 ## 4. Test status
 
 ```
-$ python3 tests/test_core.py      # 27 test functions, all pass
+$ python3 tests/test_core.py      # 28 test functions, all pass
 $ python3 tests/test_pipeline.py  # 9 test functions, all pass
 ```
 
@@ -313,9 +316,11 @@ are covered by this project's own mocked tests
 `test_archive_guild_topic_not_found`). Stated here plainly rather than
 omitted or glossed over.
 
-## 5. Real bugs found and fixed during this round of testing
+## 5. Real bugs found and fixed, across multiple rounds of testing
 
-Worth stating plainly, since they directly affected correctness:
+Worth stating plainly, since they directly affected correctness. §5a below
+covers a dedicated post-fix audit round, prompted by the question "audit
+for any other problems?" after the pagination bug was found and fixed.
 
 * **An off-by-one in page counting**: an empty/past-the-end page was being
   counted as "fetched" before the code checked whether it actually had any
@@ -377,6 +382,57 @@ Worth stating plainly, since they directly affected correctness:
   count/size figure this document stated for real threads before this fix
   was inflated by it; §3's corpus-size table was recomputed after the fix
   landed, not before.
+
+## 5a. A dedicated post-fix audit: what else was found
+
+After the pagination bug (§5) and before the real `run-warrior3`
+re-validation (§4), a full line-by-line re-read of `gaiacore.py` and
+`pipeline.py` was done specifically looking for the same classes of
+mistake, prompted directly by being asked "audit for any other
+problems?" Found and fixed:
+
+* **Guild member lists only ever fetched page 1.** The member list
+  paginates -- confirmed live, 20/page, a real guild whose own home page
+  claims "1,862 users" has an actual browsable roster of ~250 members
+  across 13 real pages (confirmed by checking pages 13 and 14 are
+  genuinely identical -- a real site discrepancy between the stated count
+  and the browsable roster, not a bug in this project's own walker, which
+  was directly verified correct against that exact case). The original
+  code fetched only the unpaginated default URL, silently missing the
+  vast majority of members for any guild bigger than ~20 people. Fixed:
+  `archive_guild` now paginates the member list the same way every other
+  pagination loop in this project does (same-ids-as-last-page stop
+  condition), recording `member_ids`/`member_pages_fetched`.
+* **A dedup-ordering bug in `fetch_image`.** The `seen_images` duplicate
+  check ran BEFORE the raw-space URL-encoding fix, but storage happened
+  AFTER -- so the exact same raw, unencoded URL (the normal case, since
+  it's extracted identically from the HTML every time it recurs) was
+  checked against a dict keyed by the post-encoding form, and could never
+  match. The image still got captured correctly on every occurrence, it
+  just silently never got the `revisit` record a real duplicate should,
+  wasting a redundant fetch and a larger WARC than necessary. Fixed by
+  moving the encoding step before the dedup check.
+* **`profile` was missing from the login-gate sidecar's tracked item
+  types** in `pipeline.py`, contradicting that same code's own stated
+  intent ("every item this pipeline ever processes is checked"). A
+  genuinely gated profile (the mechanism exists, `archive_profile` does
+  call `detect_login_gate`) would have been silently excluded from
+  `login_required_forums.txt`. Fixed.
+* **A stale, actively wrong module docstring**: `gaiacore.py`'s own
+  top-of-file documentation still said "No Flash content was found on any
+  current page" and never mentioned Journals or Guilds at all --
+  unchanged since before any of those were found, directly contradicting
+  the detailed, accurate sections added near the relevant functions
+  further down the same file. Fixed.
+
+Two things were investigated and found to be correct, not bugs, worth
+recording so they aren't re-litigated later: a power-user journal account
+with 1,016 real entries was fetched correctly in one single page (the
+archive listing does NOT paginate, confirmed directly against this much
+larger case, not just the original 13-entry sample); and the
+`JOURNAL_ENTRY_ID_RE`/`GUILD_FORUM_LINK_RE`-style loose substring
+patterns elsewhere were re-checked for the same self-referential-link
+risk the thread pagination bug had and found clean in each case checked.
 
 ## 6. Still open
 

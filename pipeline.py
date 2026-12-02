@@ -237,6 +237,8 @@ def _result_summary(d):
     elif d["type"] == "guild":
         out["guild_name"] = rec.get("name")
         out["forum_ids_discovered"] = len(rec.get("forum_ids") or [])
+        out["members_discovered"] = len(rec.get("member_ids") or [])
+        out["member_pages_fetched"] = rec.get("member_pages_fetched")
         out["images_count"] = len(rec.get("image_paths") or [])
     elif d["type"] == "guild_forum":
         out["topics_discovered"] = len(rec.get("topic_ids") or [])
@@ -309,8 +311,8 @@ class ArchiveItem(SimpleTask):
                 # processes is checked anyway, and any real hit is
                 # recorded here as a byproduct of normal operation.
                 if rec.get("login_gate") and sub["type"] in (
-                        "forum", "thread", "aquarium", "journal", "guild",
-                        "guild_forum", "guild_topic"):
+                        "forum", "thread", "profile", "aquarium", "journal",
+                        "guild", "guild_forum", "guild_topic"):
                     gated_forums.append("%s: %s" % (sub["name"], rec["login_gate"]))
                 done.append({"name": sub["name"], "type": sub["type"], "record": rec})
                 time.sleep(DELAY)

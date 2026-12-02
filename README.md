@@ -184,11 +184,20 @@ forums**, a wholly different (older, phpBB-derived) subsystem from the
 main site's own `/forum/` one, confirmed live:
 
 ```
-/guilds/id.<gid>/                guild home page (description, banner)
-/guilds/memberlist/id.<gid>      member list
-/guilds/viewforum.php?f=<fid>    a guild (sub-)forum's topic listing, paginated via &start=N (40/page)
-/guilds/viewtopic.php?t=<tid>    a guild topic's posts, paginated via &page=N (1-based)
+/guilds/id.<gid>/                   guild home page (description, banner)
+/guilds/memberlist/<page>/id.<gid>  member list, paginated, 20/page
+/guilds/viewforum.php?f=<fid>       a guild (sub-)forum's topic listing, paginated via &start=N (40/page)
+/guilds/viewtopic.php?t=<tid>       a guild topic's posts, paginated via &page=N (1-based)
 ```
+
+**The member list itself paginates** -- a real, separate completeness bug
+a later audit of this project found: confirmed live, a guild whose own
+home page states "1,862 users" has an actual browsable roster that pages
+out at a real 13 pages (~250 members, confirmed by checking that pages 13
+and 14 are genuinely identical) before repeating -- a real, observed gap
+between the site's own stated count and what's actually browsable, not a
+bug in this project's own walker. The original code only ever fetched
+page 1. Fixed.
 
 Both `f=` (forum) and `t=` (topic) ids are their own independent flat
 spaces -- confirmed live that a topic id resolves correctly with zero
@@ -205,10 +214,10 @@ topic id, `CRITICAL ERROR` -- an actual unhandled PHP error, HTTP 500 --
 for a bad forum id) -- so existence is checked by page `<title>`, not the
 usual not-found text.
 
-## Two real "always returns HTTP 200" bugs this project's own testing found and fixed
+## Real bugs this project's own testing found and fixed
 
-Both would have silently mis-marked real content, for the entire run of
-this project, until caught while investigating the gaps above:
+Found across several rounds of this project's own testing, each caught
+while investigating something else rather than by inspection alone:
 
 1. **A nonexistent profile id returns a plain HTTP 200** -- not the clean
    404-style "no page here" text this project already checked for, but a
@@ -233,6 +242,36 @@ this project, until caught while investigating the gaps above:
    second comment page is real and distinct, not a repeat the way an
    over-the-end forum/thread page is. An earlier version of this project
    only ever fetched page 1.
+3. **A serious pagination bug: padded past-the-end pages were never
+   detected.** Found while live-sampling real byte sizes for a
+   corpus-size estimate. A thread page's own "show all images" control
+   link embeds the current OFFSET (confirmed live), not a real post
+   number -- the old post-marker check counted this as a distinct post,
+   so it was never zero, and the backstop duplicate-page check (raw
+   `text == text`) never caught the repeat either, since this same link
+   made every "padded" page byte-different from the last even though the
+   real posts on it were identical. Net effect, confirmed directly:
+   `archive_thread` ran all the way to `max_pages` on every short thread
+   tested, re-fetching the same handful of posts hundreds of times over.
+   Fixed by comparing the real post-id SET against the previous page's,
+   not a loose count or raw text; applied the same defensive fix to every
+   other pagination loop in this project (forum, guild forum, guild
+   topic, aquarium comments), even where not separately confirmed live
+   for each.
+4. **Guild member lists only ever fetched page 1**, found during a
+   broader post-fix audit. The member list paginates (confirmed live,
+   20/page) -- see "Guilds" above. Fixed.
+5. **A dedup-ordering bug**: `fetch_image`'s duplicate check ran before
+   the raw-space URL-encoding fix, but storage happened after -- so the
+   exact same raw, unencoded URL (the normal case) could never be
+   recognized as a repeat on its second occurrence, silently losing the
+   `revisit` record a real duplicate should get (the image itself was
+   still captured correctly, just redundantly). Fixed by applying the
+   encoding fix before the dedup check, consistently.
+6. **A stale module docstring**: this file's own top-of-file
+   documentation still claimed "no Flash content was found anywhere,"
+   unchanged since before the Aquarium was found, and never mentioned
+   Journals or Guilds at all. Fixed.
 
 ## What isn't included, and why
 
@@ -334,7 +373,7 @@ item count above) times that type's own count estimate:
 | journal | ≈ 720 KB | **≈ 1.9 TB** |
 | aquarium | ≈ 24 KB\* | **≈ 0.84 TB**\* |
 | guild_forum | ≈ 65 KB | **≈ 0.05 TB** |
-| guild | ≈ 145 KB | **≈ 0.04 TB** |
+| guild | ≈ 187 KB | **≈ 0.045 TB** |
 | forum | ≈ 1.6 MB | **≈ 0.0007 TB** |
 | **TOTAL** | | **≈ 35 TB** |
 
@@ -359,7 +398,10 @@ held to.
 (This number was recomputed after fixing a real pagination bug this
 corpus-size work itself found -- see `SUBMISSION.md` §5 -- which had been
 inflating every thread-size sample taken during this project's earlier
-development. The fix landed before this table was produced.)
+development. The fix landed before this table was produced. guild's own
+row was further resampled after a second, related fix -- member-list
+pagination, §5a -- was found during a dedicated post-fix audit; the
+other rows were not materially affected by that one.)
 
 ## Before you run this: concurrency and IP visibility
 

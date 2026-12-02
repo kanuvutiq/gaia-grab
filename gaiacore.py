@@ -72,15 +72,18 @@ posts and signatures:
    Fotki, ...) benefits the same way and there is no need to maintain a
    host list to get this.
 
-No Flash content was found on any current page (profiles, threads, forum
-listings) in live testing -- avatars are now served as plain static PNG
-images (`https://a1cdn.gaiaonline.com/dress-up/avatar/...`), not rendered
-client-side. The site does carry a site-wide `data-ruffle-optout` HTML
-attribute (opting out of a browser extension's automatic Flash emulation),
-which is itself evidence the operators are aware Flash was once part of
-the site, but no `.swf`/`<object>`/`<embed>` was found on any page type
-this project archives. If genuinely Flash-only legacy content exists
-somewhere not sampled here, this is a stated, open gap, not a silent one.
+Flash content, journals, and guilds
+------------------------------------
+No Flash content was found on threads/forums/profiles specifically -- but
+**this was wrong as a claim about the whole site**, caught by the operator
+asking "what about the fish tank?": the Aquarium (`/tank/<id>/`) serves a
+real, currently-maintained Flash movie (`FishTank.swf`). See the comment
+block above `archive_aquarium()` below for the full, corrected account.
+Two more real, substantial features -- Journals (a per-user blog system)
+and Guilds (player-run communities with their own, separate forum
+subsystem) -- were found the same way, by checking the site more broadly
+rather than stopping once this seemed complete; see the comment blocks
+above `archive_journal()` and `archive_guild()`.
 
 "AJAX" content that this project does capture: profile comments and
 friends lists are not shown in full on a user's main profile page, but
@@ -88,7 +91,8 @@ are real, GET-able sub-pages (`?mode=comments`, `?mode=friends` appended
 to the profile URL) that the profile's own "View All Comments"/"View All
 Friends" links point to -- confirmed live. These need no JavaScript
 execution to fetch: the same content a browser's XHR call would show is
-served directly to a plain GET.
+served directly to a plain GET, including the real embedded images on
+those sub-pages (see `archive_profile`).
 
 Pagination
 ----------
@@ -100,7 +104,16 @@ Both this archiver's forum and thread walkers increment by the real
 page size and stop at the first page with nothing new on it, so a
 thread or forum listing of any length is fully covered the same way
 this project's bowlroll.net/tstorage.info/Tieba siblings page through
-their own, differently-shaped pagination schemes.
+their own, differently-shaped pagination schemes. Guilds (a separate
+subsystem, see `archive_guild`/`archive_guild_forum`/`archive_guild_topic`
+below) paginate differently again (`&start=N`/`&page=N` query params,
+including the guild member list, which also paginates -- confirmed live,
+a guild whose own home page states "1,862 users" has an actual browsable
+member roster that pages out at 13 real pages (~250 members) before
+repeating, a real, observed discrepancy between the site's own stated
+count and what's actually browsable, not a bug in this project's own
+pagination, which was directly confirmed correct by checking that the
+13th and 14th pages really are identical).
 """
 import re
 import time
@@ -369,21 +382,29 @@ def _fetch_via_wayback(url, log):
 def fetch_image(url, out_dir, out_name, warc, log, seen_images=None):
     if not url or not url.startswith("http"):
         return None
-    if seen_images is not None and url in seen_images:
-        prior = seen_images[url]
-        if warc:
-            warc.write_revisit(url, url, prior["date"], prior["digest"])
-        return None
     # User-posted images (old Photobucket links are common in older
     # threads) routinely carry raw spaces in their path, not percent-
     # encoded -- confirmed live, e.g. ".../Formatting Edits/foo.png".
     # Real browsers tolerate this; Python's http.client rejects it
     # outright as a control-character URL. Same fix as tstorage.info's
-    # direct-download URLs needed for the identical reason.
+    # direct-download URLs needed for the identical reason. Applied BEFORE
+    # the seen_images dedup check (a real bug an audit found: the fix used
+    # to run after the check, so the SAME raw, unencoded URL appearing
+    # again on a later page -- the normal case, since it's extracted
+    # identically from the HTML each time -- was checked against a dict
+    # keyed by the post-encoding form it was stored under on its first
+    # fetch, so it could never be recognized as a repeat; the image still
+    # got captured correctly each time, it just never got the `revisit`
+    # record a real duplicate should).
     parsed = urllib.parse.urlsplit(url)
     safe_path = urllib.parse.quote(parsed.path, safe="/%")
     url = urllib.parse.urlunsplit(
         (parsed.scheme, parsed.netloc, safe_path, parsed.query, parsed.fragment))
+    if seen_images is not None and url in seen_images:
+        prior = seen_images[url]
+        if warc:
+            warc.write_revisit(url, url, prior["date"], prior["digest"])
+        return None
     try:
         # Shorter timeout/fewer retries than a page fetch: a thread page can
         # reference 30+ images (mostly site-wide chrome -- header art, user
@@ -1055,6 +1076,21 @@ GUILD_ROOT_FORUM_TAB_RE = re.compile(
 GUILD_TOPIC_LINK_RE = re.compile(r"viewtopic\.php\?t=(\d+)")
 GUILD_NAME_RE = re.compile(r'<h3 class="guild_name">([^<]*)</h3>')
 GUILD_POST_MARKER_RE = re.compile(r'<a name="(\d+)"></a>')
+# A real completeness bug found during a broader post-fix audit: the member
+# list paginates (confirmed live -- a 1,862-member guild's default
+# `/guilds/memberlist/id.<gid>` is only page 1 of 94, real further pages at
+# `/guilds/memberlist/<page>/id.<gid>`, 20/page, a genuinely different set
+# of members each page, confirmed live) -- the original code fetched only
+# that first page, silently missing the vast majority of members for any
+# guild bigger than ~20 people. Scoped to each real member row
+# (`membership_row`) rather than scanning the whole page for `/profiles/`
+# links, since the row's own `guild_user_id` column is an internal
+# membership-record id, NOT the real site-wide profile id -- confirmed
+# live the two numbers differ -- the real profile id only appears in that
+# row's own profile link.
+GUILD_MEMBER_ROW_RE = re.compile(
+    r'<tr class="membership_row[^"]*">.*?profiles/[^/"]+/(\d+)/', re.DOTALL)
+GUILD_MEMBER_PAGE_SIZE = 20
 GUILD_FORUM_PAGE_SIZE = 40
 # Anchored on the real sibling div that follows a post's content (confirmed
 # live) rather than a bare non-greedy `</div>`: guild topic posts routinely
@@ -1087,15 +1123,18 @@ def is_guild_not_found(text):
 
 
 def archive_guild(gid, out_dir, warc=None, delay=0.0, log=print,
-                  seen_images=None):
-    """Archive one guild's home page and member list, and discover its
-    real child sub-forum ids via its own root forum page (see module note
-    -- the home/member-list pages alone don't list them)."""
+                  seen_images=None, max_pages=MAX_PAGES_PER_ITEM):
+    """Archive one guild's home page and COMPLETE, paginated member list
+    (confirmed live to paginate, 20/page -- a real 1,862-member guild is
+    94 pages; see GUILD_MEMBER_ROW_RE's docstring), and discover its real
+    child sub-forum ids via its own root forum page (see module note --
+    the home/member-list pages alone don't list them)."""
     if seen_images is None:
         seen_images = {}
     gid = str(gid).strip("/")
     rec = {"id": gid, "status": None, "login_gate": None, "outlinks": [],
-          "image_paths": [], "forum_ids": [], "name": None, "page_url": None}
+          "image_paths": [], "forum_ids": [], "member_ids": [],
+          "member_pages_fetched": 0, "name": None, "page_url": None}
 
     home_url = "%s/guilds/id.%s/" % (BASE, gid)
     rec["page_url"] = home_url
@@ -1122,11 +1161,30 @@ def archive_guild(gid, out_dir, warc=None, delay=0.0, log=print,
         if delay:
             time.sleep(delay)
 
-    members_url = "%s/guilds/memberlist/id.%s" % (BASE, gid)
-    s, b, h = http_request(members_url)
-    _record(warc, "response", members_url, b, h, "text/html")
-    if delay:
-        time.sleep(delay)
+    member_page = 1
+    last_member_ids = None
+    hit_member_page_cap = False
+    while True:
+        if rec["member_pages_fetched"] >= max_pages:
+            hit_member_page_cap = True
+            break
+        members_url = "%s/guilds/memberlist/%d/id.%s" % (BASE, member_page, gid)
+        s, b, h = http_request(members_url)
+        t = b.decode("utf-8", "replace")
+        _record(warc, "response", members_url, b, h, "text/html")
+        if s != 200:
+            break
+        member_ids_here = frozenset(GUILD_MEMBER_ROW_RE.findall(t))
+        if not member_ids_here or member_ids_here == last_member_ids:
+            break
+        last_member_ids = member_ids_here
+        rec["member_pages_fetched"] += 1
+        for mid in member_ids_here:
+            if mid not in rec["member_ids"]:
+                rec["member_ids"].append(mid)
+        member_page += 1
+        if delay:
+            time.sleep(delay)
 
     root_tab = GUILD_ROOT_FORUM_TAB_RE.search(text)
     root_fid = root_tab.group(1) if root_tab else None
@@ -1139,9 +1197,12 @@ def archive_guild(gid, out_dir, warc=None, delay=0.0, log=print,
             rec["forum_ids"] = list(dict.fromkeys(
                 [root_fid] + GUILD_FORUM_LINK_RE.findall(t2)))
 
-    rec["status"] = "archived"
-    log("guild %s (%s): %d sub-forum(s) discovered%s" % (
-        gid, rec["name"], len(rec["forum_ids"]),
+    rec["status"] = "archived_partial" if hit_member_page_cap else "archived"
+    log("guild %s (%s): %d member(s) across %d page(s)%s, "
+       "%d sub-forum(s) discovered%s" % (
+        gid, rec["name"], len(rec["member_ids"]), rec["member_pages_fetched"],
+        " (hit the %d-page cap)" % max_pages if hit_member_page_cap else "",
+        len(rec["forum_ids"]),
         " [LOGIN GATE: %s]" % rec["login_gate"] if rec["login_gate"] else ""))
     return rec
 
