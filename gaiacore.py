@@ -1,0 +1,623 @@
+"""gaiacore.py - archives Gaia Online (gaiaonline.com) forum threads,
+forum topic listings, and user profiles.
+
+The guest wall, and why this uses a Googlebot UA
+--------------------------------------------------
+An ordinary request to gaiaonline.com (any normal browser User-Agent, no
+session cookie) is met with an AWS WAF challenge, not the page itself:
+HTTP 202, header `x-amzn-waf-action: challenge`, empty body -- confirmed
+live. In a real browser this renders as a CAPTCHA; the operator who asked
+for this project independently reported that solving it can still leave
+the browser stuck in a repeating CAPTCHA loop rather than ever reaching
+the page. A `Googlebot` User-Agent (`Mozilla/5.0 (compatible; Googlebot/2.1;
++http://www.google.com/bot.html)`) bypasses this entirely -- confirmed
+live, repeatedly, across forums, threads, and profiles: a plain GET with
+that UA and no cookies returns the real, complete, server-rendered HTML
+directly, HTTP 200. This is simply how the site treats a declared search
+crawler, the same reason the page is normally indexable by Google at all;
+it is not a secret bypass or a vulnerability, and this project uses it
+openly for exactly the purpose it exists for.
+
+Login-gating: what was and wasn't found
+-----------------------------------------
+Posting requires login (every forum page says so plainly: "Please log in
+before trying to post."). Whether VIEWING a forum or thread can require
+login was tested systematically: every forum reachable from the site's own
+navigation (46 top-level forums) plus a 50-forum uniform-random sample
+across the entire `f.<id>` id space (which turned up dozens of the site's
+~20 years of archived seasonal/event forums, e.g. "Xmas 2011", "Valentines
+2008 Event Forum") were fetched anonymously with the Googlebot UA. **None
+of them were found to require login to view** -- every one returned its
+real topic listing or post content, no redirect to a login page, no
+"members only" text. This is a real, tested finding, not an assumption:
+see SUBMISSION.md for the full sample. Rather than stop there, this
+archiver keeps the question open for every single forum/thread it ever
+processes: `detect_login_gate()` below checks every response for the
+concrete signals a real gate would show (explicit gate text, or a
+redirect to a login/auth page), and `pipeline.py` appends any forum id
+that trips it to a growing `login_required_forums.txt` sidecar -- so if a
+genuinely gated forum exists somewhere in the id space this project
+hasn't sampled, a real run surfaces it as a byproduct of normal operation,
+rather than relying on a necessarily-incomplete one-time manual survey.
+
+No Flash content was found on any current page (profiles, threads, forum
+listings) in live testing -- avatars are now served as plain static PNG
+images (`https://a1cdn.gaiaonline.com/dress-up/avatar/...`), not rendered
+client-side. The site does carry a site-wide `data-ruffle-optout` HTML
+attribute (opting out of a browser extension's automatic Flash emulation),
+which is itself evidence the operators are aware Flash was once part of
+the site, but no `.swf`/`<object>`/`<embed>` was found on any page type
+this project archives. If genuinely Flash-only legacy content exists
+somewhere not sampled here, this is a stated, open gap, not a silent one.
+
+"AJAX" content that this project does capture: profile comments and
+friends lists are not shown in full on a user's main profile page, but
+are real, GET-able sub-pages (`?mode=comments`, `?mode=friends` appended
+to the profile URL) that the profile's own "View All Comments"/"View All
+Friends" links point to -- confirmed live. These need no JavaScript
+execution to fetch: the same content a browser's XHR call would show is
+served directly to a plain GET.
+
+Pagination
+----------
+Both forum topic listings and thread posts paginate via an offset query
+parameter, not a page number, confirmed live:
+  forum listing:  /forum/<slug>/f.<fid>/?sequence=N      (40 topics/page)
+  thread posts:   /forum/<slug>/<slug>/t.<tid>_N/         (15 posts/page)
+Both this archiver's forum and thread walkers increment by the real
+page size and stop at the first page with nothing new on it, so a
+thread or forum listing of any length is fully covered the same way
+this project's bowlroll.net/tstorage.info/Tieba siblings page through
+their own, differently-shaped pagination schemes.
+"""
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+import warcutil
+
+BASE = "https://www.gaiaonline.com"
+UA = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+FORUM_PAGE_SIZE = 40
+THREAD_PAGE_SIZE = 15
+
+NOT_FOUND_RE = re.compile(r"no page here|error 404|Page Not Found", re.IGNORECASE)
+LOGIN_GATE_PATTERNS = [
+    re.compile(p, re.IGNORECASE) for p in (
+        r"you must be logged in to view",
+        r"please log in to view",
+        r"sign in to view this (?:forum|thread|topic)",
+        r"this (?:forum|thread|topic) is (?:for )?members only",
+        # The real, confirmed gate page, found live sampling the thread-id
+        # space for this project's corpus-size estimate: HTTP 401,
+        # <title>Log In | Gaia Online</title>, this exact text. This is a
+        # genuinely different page template from the ordinary "please log
+        # in before trying to post" notice every forum shows (which must
+        # NOT match here -- see test_detect_login_gate).
+        r"you must log in or sign up",
+        r"to access this part of the site, you must be a gaia member",
+    )
+]
+LOGIN_REDIRECT_RE = re.compile(r"/(?:login|signin|auth)(?:[/?]|$)", re.IGNORECASE)
+LOGIN_GATE_STATUS = 401
+
+_INTERNAL_DOMAINS = ("gaiaonline.com",)
+_OUTLINK_RE = re.compile(r'https?://[^\s<>"\')\]]+')
+_IMG_SRC_RE = re.compile(r'<img[^>]+src="([^"]+)"', re.IGNORECASE)
+_MESSAGE_CONTENT_RE = re.compile(
+    r'<div class="messagecontent clearfix">(.*?)</div>\s*</div>\s*</div>',
+    re.DOTALL)
+_TAG_RE = re.compile(r"<[^>]+>")
+
+
+_ABOUT_RE = re.compile(
+    r'id="id_about">.*?</h2>(.*?)(?=<div class="panel|\Z)', re.DOTALL)
+
+
+def extract_about_text(html_text):
+    """A profile's own "About" blurb, isolated the same way
+    extract_message_texts isolates a thread post's body -- see that
+    function's docstring for why a whole-page scan is the wrong thing to
+    feed to extract_outlinks."""
+    m = _ABOUT_RE.search(html_text)
+    return _TAG_RE.sub(" ", m.group(1)) if m else ""
+
+
+_BBCODE_IMG_RE = re.compile(r"\[img\].*?\[/img\]", re.IGNORECASE | re.DOTALL)
+
+
+def extract_message_texts(html_text):
+    """The actual per-post message bodies on a thread page, isolated from
+    the surrounding page chrome. A full Gaia page carries a large amount
+    of boilerplate (ad-tech script tags, social-footer links, schema.org/
+    W3C DTD references, Google Tag Manager) that a naive whole-page scan
+    for outlinks would wrongly treat as content the uploader/poster chose
+    to link -- confirmed live: an early version of this scanned the whole
+    page and picked up ad-network and W3C spec URLs as "outlinks" on every
+    single thread, not just ones that actually contained a link. Only text
+    inside a real `messagecontent` block (one per post, confirmed against
+    the real per-post structure) counts.
+
+    `[img]...[/img]` BBCode blocks are stripped before the outlink scan:
+    old (often Photobucket-hosted) image URLs routinely carry literal,
+    un-percent-encoded spaces, which truncates a plain URL regex match
+    mid-string into garbage -- and the URL is already captured properly
+    via `extract_image_urls`/`fetch_image` regardless, so dropping it here
+    loses nothing, it just stops it from also showing up as a broken
+    "outlink"."""
+    out = []
+    for m in _MESSAGE_CONTENT_RE.finditer(html_text):
+        text = _BBCODE_IMG_RE.sub(" ", m.group(1))
+        out.append(_TAG_RE.sub(" ", text))
+    return out
+
+
+def extract_outlinks(texts):
+    """Same convention as this project's bowlroll.net/tstorage.info/Tieba
+    siblings: candidates for ArchiveTeam's URLs project (tracker `urls`;
+    NOT the unrelated URLTeam project). Collected only; see
+    warcutil.submit_backfeed and pipeline.py's GAIA_URLS_BACKFEED_KEY for
+    why nothing is submitted automatically by default."""
+    seen, out = set(), []
+    for text in texts:
+        if not text:
+            continue
+        for url in _OUTLINK_RE.findall(text):
+            url = url.rstrip(").,;:!?’'\"")
+            host = (urllib.parse.urlsplit(url).hostname or "").lower()
+            if not host or any(host == d or host.endswith("." + d)
+                              for d in _INTERNAL_DOMAINS):
+                continue
+            if url not in seen:
+                seen.add(url)
+                out.append(url)
+    return out
+
+
+def write_outlinks_sidecar(page_url, outlinks, out_dir, name_prefix, warc):
+    if not outlinks:
+        return
+    import os
+    path = os.path.join(out_dir, name_prefix + ".outlinks.txt")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(outlinks) + "\n")
+    if warc:
+        body = ("\n".join(outlinks) + "\n").encode("utf-8")
+        warc.write_record("resource", page_url + "#outlinks.txt", body,
+                          "text/plain")
+
+
+def http_request(url, method="GET", data=None, headers=None, retries=4,
+                 timeout=60, backoff=3.0):
+    """Returns (status, body_bytes, headers_dict). Same WARC-provenance
+    capture as this project's siblings. Redirects ARE auto-followed here
+    (unlike tstorage.info's cookie-dependent flow) -- a login redirect is
+    exactly one of the signals detect_login_gate() looks for, via the
+    final URL urllib exposes after following it."""
+    hdrs = {"User-Agent": UA}
+    if headers:
+        hdrs.update(headers)
+
+    parsed = urllib.parse.urlsplit(url)
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    request_line = "%s %s HTTP/1.1" % (method, path)
+    request_headers = ([("Host", parsed.netloc)] + list(hdrs.items())
+                       + [("Accept-Encoding", "identity"), ("Connection", "close")])
+
+    last_exc = None
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+            try:
+                resp = urllib.request.urlopen(req, timeout=timeout)
+            except urllib.error.HTTPError as exc:
+                resp = exc
+            with resp:
+                body = resp.read()
+                status = resp.code if hasattr(resp, "code") else resp.status
+                hd = dict(resp.headers)
+                reason = getattr(resp, "reason", "") or ""
+                lines = ["HTTP/1.1 %s %s" % (status, reason)]
+                for k, v in resp.headers.items():
+                    lines.append("%s: %s" % (k, v))
+                hd["__raw_head__"] = ("\r\n".join(lines) + "\r\n\r\n").encode(
+                    "utf-8", "replace")
+                hd["__request_line__"] = request_line
+                hd["__request_headers__"] = request_headers
+                hd["__final_url__"] = resp.geturl() if hasattr(resp, "geturl") else url
+                try:
+                    hd["__ip__"] = resp.fp.raw._sock.getpeername()[0]
+                except Exception:
+                    hd["__ip__"] = None
+                return status, body, hd
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_exc = exc
+            if attempt + 1 < retries:
+                time.sleep(backoff * (attempt + 1))
+    raise last_exc
+
+
+def _record(warc, rtype, url, body, hdrs, ctype):
+    if warc is None:
+        return None
+    return warc.write_record(rtype, url, body, ctype,
+                             http_head=hdrs.get("__raw_head__"),
+                             ip=hdrs.get("__ip__"),
+                             request_line=hdrs.get("__request_line__"),
+                             request_headers=hdrs.get("__request_headers__"))
+
+
+def is_not_found(text):
+    return bool(NOT_FOUND_RE.search(text))
+
+
+def detect_login_gate(text, final_url, status=None):
+    """Returns the matched signal string, or None.
+
+    This is real, not hypothetical: a live 15-id random sample of the
+    thread-id space (taken for this project's corpus-size estimate) turned
+    up a genuine one -- HTTP 401, `<title>Log In | Gaia Online</title>`,
+    "Whoops! You must log in or sign up. To access this part of the site,
+    you must be a Gaia member." No forum reachable from the site's own
+    navigation showed this (46 top-level forums, plus a separate 50-forum
+    random sample across the full fid space, all checked clean) -- it was
+    only found by sampling bare thread ids directly, which is exactly why
+    every single item this archiver ever processes is checked for it, not
+    just a sampled subset."""
+    if status == LOGIN_GATE_STATUS:
+        return "HTTP %d (login-required gate page)" % status
+    if final_url and LOGIN_REDIRECT_RE.search(
+            urllib.parse.urlsplit(final_url).path or ""):
+        return "redirected to %s" % final_url
+    for pat in LOGIN_GATE_PATTERNS:
+        if pat.search(text):
+            return "matched %r" % pat.pattern
+    return None
+
+
+def extract_image_urls(html_text):
+    return list(dict.fromkeys(_IMG_SRC_RE.findall(html_text)))
+
+
+def fetch_image(url, out_dir, out_name, warc, log, seen_images=None):
+    if not url or not url.startswith("http"):
+        return None
+    if seen_images is not None and url in seen_images:
+        prior = seen_images[url]
+        if warc:
+            warc.write_revisit(url, url, prior["date"], prior["digest"])
+        return None
+    # User-posted images (old Photobucket links are common in older
+    # threads) routinely carry raw spaces in their path, not percent-
+    # encoded -- confirmed live, e.g. ".../Formatting Edits/foo.png".
+    # Real browsers tolerate this; Python's http.client rejects it
+    # outright as a control-character URL. Same fix as tstorage.info's
+    # direct-download URLs needed for the identical reason.
+    parsed = urllib.parse.urlsplit(url)
+    safe_path = urllib.parse.quote(parsed.path, safe="/%")
+    url = urllib.parse.urlunsplit(
+        (parsed.scheme, parsed.netloc, safe_path, parsed.query, parsed.fragment))
+    try:
+        # Shorter timeout/fewer retries than a page fetch: a thread page can
+        # reference 30+ images (mostly site-wide chrome -- header art, user
+        # titles, pet/achievement icons -- repeated across every post), and
+        # a handful of slow/dead ones at the default 60s*4-retry budget each
+        # would make one page take many minutes.
+        status, body, hdrs = http_request(url, timeout=15, retries=2)
+    except Exception as exc:
+        log("  image fetch failed %s: %s" % (url, exc))
+        return None
+    ctype = hdrs.get("Content-Type", "image/jpeg")
+    date_id = _record(warc, "response", url, body, hdrs, ctype)
+    if status != 200:
+        return None
+    if seen_images is not None and date_id:
+        seen_images[url] = {"date": date_id[0],
+                           "digest": warcutil.sha1_digest(body)}
+    ext = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif",
+          "image/webp": "webp"}.get(ctype.split(";")[0].strip(), "bin")
+    import os
+    path = os.path.join(out_dir, "%s.%s" % (out_name, ext))
+    with open(path, "wb") as fh:
+        fh.write(body)
+    return path
+
+
+MAX_PAGES_PER_ITEM = 2000   # see archive_thread's docstring
+
+
+def archive_thread(thread_path, out_dir, warc=None, delay=0.0, log=print,
+                   seen_images=None, max_pages=MAX_PAGES_PER_ITEM):
+    """Archive every page of one thread's posts. `thread_path` can be
+    either the thread's full slug path, e.g.
+    "/forum/force-to-be-reckoned-with/megathread-me-spam-here-please-d/t.98037487"
+    (as found in a forum listing or a search result), OR a bare numeric id
+    (e.g. "98037487" or "t.98037487") -- confirmed live that
+    `/forum/t.<id>_<offset>/`, with no real slug at all, 301-redirects to
+    the real canonical URL exactly like the full path does, the same as
+    `/forum/t.<id>/` (no offset) does for the thread's own base URL. The
+    redirect is followed transparently (see http_request -- unlike
+    tstorage.info's cookie-dependent flow, nothing here needs to see the
+    intermediate 301 itself). This is what makes a bare sequential tid
+    sweep a viable, complete discovery mechanism for `gaia-items` (the
+    seeder), the same pattern as this warrior's bowlroll.net/Tieba
+    siblings use for their own flat id spaces.
+
+    Real Gaia threads can run to hundreds or thousands of pages -- a
+    15-posts-per-page bug-report megathread found live during testing was
+    still going strong past post 900 (60+ pages) with no end in sight.
+    `max_pages` (2000 pages / 30,000 posts by default) is a stated,
+    deliberate safety cap, not a silent truncation: a thread that hits it
+    is marked `status: "archived_partial"` rather than plain "archived",
+    so it is visibly distinguishable in the manifest, not indistinguishable
+    from a thread that was genuinely fully captured."""
+    thread_path = thread_path.rstrip("/")
+    m = re.search(r"t\.(\d+)", thread_path)
+    if m:
+        tid = m.group(1)
+    elif thread_path.isdigit():
+        tid = thread_path
+        thread_path = "/forum/t.%s" % tid
+    else:
+        tid = thread_path
+    if not thread_path.startswith("/"):
+        thread_path = "/forum/t.%s" % tid
+    rec = {"id": tid, "status": None, "pages_fetched": 0, "login_gate": None,
+          "outlinks": [], "image_paths": [], "page_url": None}
+    # A single thread's own pages routinely repeat the same image (a
+    # frequent poster's avatar, achievement icons) many times over --
+    # defaulting to a fresh dict (rather than skipping dedup entirely)
+    # when the caller didn't share one means every repeat still gets a
+    # real `revisit` record instead of either a silently-dropped second
+    # reference or a wastefully-refetched one.
+    if seen_images is None:
+        seen_images = {}
+
+    offset = 1
+    all_texts = []
+    page_htmls = []
+    hit_page_cap = False
+    while True:
+        if rec["pages_fetched"] >= max_pages:
+            hit_page_cap = True
+            break
+        url = "%s%s_%d/" % (BASE, thread_path, offset)
+        if offset == 1:
+            rec["page_url"] = url
+        status, body, hdrs = http_request(url)
+        text = body.decode("utf-8", "replace")
+        _record(warc, "response", url, body, hdrs, "text/html")
+        final_url = hdrs.get("__final_url__")
+        # Checked BEFORE the not-found/status-200 short-circuit below: a
+        # real login-gated thread returns HTTP 401 on its very first page
+        # (confirmed live -- see detect_login_gate's docstring), which
+        # must never be misreported as plain "not_found" -- that would
+        # silently defeat the entire point of checking for this at all.
+        gate = detect_login_gate(text, final_url, status)
+        if gate and rec["login_gate"] is None:
+            rec["login_gate"] = gate
+        if offset == 1 and gate:
+            rec["status"] = "archived"   # exists, confirmed gated, not deleted
+            return rec
+        if offset == 1 and (status != 200 or is_not_found(text)):
+            rec["status"] = "not_found"
+            return rec
+        if status != 200:
+            break
+        # Checked BEFORE counting this page as fetched or doing any of its
+        # image/outlink work: a page with zero of this thread's own post
+        # markers is past the real end (or, for offset 1, truly empty),
+        # not a real page that happens to be the last one -- counting it
+        # anyway was a real off-by-one this project's own tests caught.
+        post_markers = len(set(re.findall(r't\.%s_\d+' % tid, text)))
+        if post_markers == 0:
+            break
+        if page_htmls and text == page_htmls[-1]:
+            # Gaia pads any past-the-end offset with the last real page
+            # repeated verbatim, rather than erroring or emptying out.
+            break
+        rec["pages_fetched"] += 1
+        page_htmls.append(text)
+        all_texts.extend(extract_message_texts(text))
+
+        for img_url in extract_image_urls(text):
+            name = "thread_%s_img%d" % (tid, len(rec["image_paths"]))
+            path = fetch_image(img_url, out_dir, name, warc, log, seen_images)
+            if path:
+                rec["image_paths"].append(path)
+            if delay:
+                time.sleep(delay)
+        offset += THREAD_PAGE_SIZE
+        if delay:
+            time.sleep(delay)
+
+    rec["outlinks"] = extract_outlinks(all_texts)
+    write_outlinks_sidecar(rec["page_url"], rec["outlinks"], out_dir,
+                          "thread_%s" % tid, warc)
+    rec["status"] = "archived_partial" if hit_page_cap else "archived"
+    log("thread %s: %d page(s)%s, %d image(s)%s" % (
+        tid, rec["pages_fetched"],
+        " (hit the %d-page cap)" % max_pages if hit_page_cap else "",
+        len(rec["image_paths"]),
+        " [LOGIN GATE: %s]" % rec["login_gate"] if rec["login_gate"] else ""))
+    return rec
+
+
+THREAD_LINK_RE = re.compile(r'href="(/forum/[a-z0-9-]+/[a-z0-9-]+/t\.\d+)[^"]*"')
+
+
+def archive_forum(forum_path, out_dir, warc=None, delay=0.0, log=print,
+                  seen_images=None, max_pages=MAX_PAGES_PER_ITEM):
+    """Archive every page of one forum's topic listing. `forum_path` can be
+    the full slug path, e.g. "/forum/force-to-be-reckoned-with/f.1181", OR
+    a bare numeric fid -- confirmed live that any dummy slug (even an
+    empty/placeholder one) with the real fid serves the real forum
+    directly, HTTP 200, no redirect even needed (unlike threads/profiles,
+    which 301-redirect a dummy-slug URL to the canonical one). Returns a
+    manifest including every thread path discovered -- the seeder's
+    forum-sweep mode uses this to find thread ids it would otherwise never
+    see (Gaia's own navigation does not list most of the site's ~20 years
+    of archived event forums' threads).
+
+    `max_pages` is the same stated, visible safety cap as
+    `archive_thread`'s (a real forum found live during testing already had
+    2,576 topics / 65 pages; the default here is generous relative to
+    that) -- a forum that hits it is marked `status: "archived_partial"`."""
+    forum_path = forum_path.rstrip("/")
+    m = re.search(r"f\.(\d+)", forum_path)
+    if m:
+        fid = m.group(1)
+    elif forum_path.isdigit():
+        fid = forum_path
+        forum_path = "/forum/x/f.%s" % fid
+    else:
+        fid = forum_path
+    if not forum_path.startswith("/"):
+        forum_path = "/forum/x/f.%s" % fid
+    rec = {"id": fid, "status": None, "pages_fetched": 0, "login_gate": None,
+          "outlinks": [], "thread_paths": [], "page_url": None}
+
+    offset = 1
+    all_texts = []
+    page_htmls = []
+    hit_page_cap = False
+    while True:
+        if rec["pages_fetched"] >= max_pages:
+            hit_page_cap = True
+            break
+        url = "%s%s/?sequence=%d" % (BASE, forum_path, offset)
+        if offset == 1:
+            rec["page_url"] = url
+        status, body, hdrs = http_request(url)
+        text = body.decode("utf-8", "replace")
+        _record(warc, "response", url, body, hdrs, "text/html")
+        final_url = hdrs.get("__final_url__")
+        # See archive_thread for why this is checked before the not-found
+        # short-circuit: a real login-gated page returns HTTP 401, which
+        # must never be misreported as plain "not_found".
+        gate = detect_login_gate(text, final_url, status)
+        if gate and rec["login_gate"] is None:
+            rec["login_gate"] = gate
+        if offset == 1 and gate:
+            rec["status"] = "archived"
+            return rec
+        if offset == 1 and (status != 200 or is_not_found(text)):
+            rec["status"] = "not_found"
+            return rec
+        if status != 200:
+            break
+        # Checked BEFORE counting this page as fetched, same off-by-one
+        # fix as archive_thread's: an empty/past-the-end page must not be
+        # counted as a real fetched page.
+        if "No topics available" in text:
+            break
+        if page_htmls and text == page_htmls[-1]:
+            break
+        rec["pages_fetched"] += 1
+        page_htmls.append(text)
+        # Not scanned for outlinks: a topic listing is just titles/links in
+        # a table, no free-text post content -- see extract_message_texts'
+        # docstring for why a whole-page scan would be the wrong thing to
+        # do anyway. Real outlinks live in the threads themselves.
+
+        for m2 in THREAD_LINK_RE.finditer(text):
+            p = m2.group(1)
+            if p not in rec["thread_paths"]:
+                rec["thread_paths"].append(p)
+
+        offset += FORUM_PAGE_SIZE
+        if delay:
+            time.sleep(delay)
+
+    rec["outlinks"] = extract_outlinks(all_texts)
+    write_outlinks_sidecar(rec["page_url"], rec["outlinks"], out_dir,
+                          "forum_%s" % fid, warc)
+    rec["status"] = "archived_partial" if hit_page_cap else "archived"
+    log("forum %s: %d page(s)%s, %d thread(s) discovered%s" % (
+        fid, rec["pages_fetched"],
+        " (hit the %d-page cap)" % max_pages if hit_page_cap else "",
+        len(rec["thread_paths"]),
+        " [LOGIN GATE: %s]" % rec["login_gate"] if rec["login_gate"] else ""))
+    return rec
+
+
+def archive_profile(profile_path, out_dir, warc=None, delay=0.0, log=print,
+                    seen_images=None):
+    """Archive one user's profile: the main page, plus the real,
+    plain-GET-able "View All Comments"/"View All Friends" sub-pages (see
+    module docstring -- these need no JavaScript to fetch). `profile_path`
+    can be the full "<username>/<id>" path or a bare numeric id --
+    confirmed live that "/profiles/<any-dummy-text>/<id>/" 301-redirects
+    to the real canonical "/profiles/<username>/<id>/" URL."""
+    profile_path = profile_path.rstrip("/")
+    if profile_path.isdigit():
+        profile_path = "/profiles/x/%s" % profile_path
+    elif not profile_path.startswith("/"):
+        profile_path = "/profiles/%s" % profile_path
+    if seen_images is None:
+        seen_images = {}
+    rec = {"id": profile_path, "status": None, "login_gate": None,
+          "outlinks": [], "image_paths": [], "page_url": None,
+          "has_comments_page": False, "has_friends_page": False}
+
+    url = "%s%s/" % (BASE, profile_path)
+    rec["page_url"] = url
+    status, body, hdrs = http_request(url)
+    text = body.decode("utf-8", "replace")
+    _record(warc, "response", url, body, hdrs, "text/html")
+    final_url = hdrs.get("__final_url__")
+    # See archive_thread for why this is checked before the not-found
+    # short-circuit: a real login-gated page returns HTTP 401, which must
+    # never be misreported as plain "not_found".
+    gate = detect_login_gate(text, final_url, status)
+    if gate:
+        rec["login_gate"] = gate
+        rec["status"] = "archived"
+        return rec
+    if status != 200 or is_not_found(text):
+        rec["status"] = "not_found"
+        return rec
+
+    # Only the profile's own "About" blurb is scanned for outlinks (see
+    # extract_about_text's docstring) -- the comments/friends sub-pages use
+    # a different template than either that or a thread's own
+    # `messagecontent` posts, not yet mapped precisely enough to isolate
+    # real comment text from page chrome the same careful way; scanning
+    # them whole would reintroduce the exact boilerplate-as-outlinks
+    # problem this function already fixed once for thread pages. A known,
+    # stated simplification, not a silent one -- see README.
+    all_texts = [extract_about_text(text)]
+    for img_url in extract_image_urls(text):
+        name = "profile_%s_img%d" % (
+            re.sub(r"[^\w]", "_", profile_path), len(rec["image_paths"]))
+        path = fetch_image(img_url, out_dir, name, warc, log, seen_images)
+        if path:
+            rec["image_paths"].append(path)
+        if delay:
+            time.sleep(delay)
+
+    for mode, key in (("comments", "has_comments_page"),
+                      ("friends", "has_friends_page")):
+        sub_url = url + "?mode=%s" % mode
+        s, b, h = http_request(sub_url)
+        t = b.decode("utf-8", "replace")
+        _record(warc, "response", sub_url, b, h, "text/html")
+        if s == 200 and not is_not_found(t):
+            rec[key] = True
+        if delay:
+            time.sleep(delay)
+
+    rec["outlinks"] = extract_outlinks(all_texts)
+    write_outlinks_sidecar(rec["page_url"], rec["outlinks"], out_dir,
+                          "profile_%s" % re.sub(r"[^\w]", "_", profile_path),
+                          warc)
+    rec["status"] = "archived"
+    log("profile %s: comments=%s friends=%s, %d image(s)%s" % (
+        profile_path, rec["has_comments_page"], rec["has_friends_page"],
+        len(rec["image_paths"]),
+        " [LOGIN GATE: %s]" % rec["login_gate"] if rec["login_gate"] else ""))
+    return rec

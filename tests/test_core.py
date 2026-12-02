@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""Unit tests for gaiacore.py (no network needed)."""
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir))
+import gaiacore
+import warcutil
+from warcutil import WarcWriter
+
+FAKE_THREAD_PAGE_1 = """<html><body>
+<div class="message"><div class="messagecontent clearfix">
+<div class="post-directlink"><a href="/forum/x/y/t.555_1/#1">Post: 555_1</a></div>
+<div class="content">First post see https://example.com/ref and [img]http://i97.photobucket.com/weird url.jpg[/img]</div>
+</div></div></div>
+<div class="message"><div class="messagecontent clearfix">
+<div class="post-directlink"><a href="/forum/x/y/t.555_2/#2">Post: 555_2</a></div>
+<div class="content">Second post</div>
+</div></div></div>
+<img src="https://graphics.gaiaonline.com/avatar1.png" />
+</body></html>"""
+
+# Same avatar as page 1 -- its SECOND fetch (on this, a different page)
+# must produce a WARC `revisit` record, not a silent second download.
+FAKE_THREAD_PAGE_2 = """<html><body>
+<div class="message"><div class="messagecontent clearfix">
+<div class="post-directlink"><a href="/forum/x/y/t.555_16/#16">Post: 555_16</a></div>
+<div class="content">Sixteenth post, same poster</div>
+</div></div></div>
+<img src="https://graphics.gaiaonline.com/avatar1.png" />
+</body></html>"""
+
+FAKE_THREAD_PAGE_EMPTY = "<html><body>no posts here t.000_0</body></html>"
+
+FAKE_NOT_FOUND = "<html><body>Oops, there's no page here! (error 404)</body></html>"
+
+FAKE_FORUM_PAGE = """<html><body>
+<table class="forum-list">
+<a href="/forum/some-forum/topic-one/t.111">Topic One</a>
+<a href="/forum/some-forum/topic-two/t.222">Topic Two</a>
+</table>
+</body></html>"""
+
+FAKE_FORUM_PAGE_EMPTY = "<html><body><strong>No topics available</strong></body></html>"
+
+FAKE_PROFILE_PAGE = """<html><body>
+<div class="panel about_panel postcontent" id="id_about">
+<h2 id="about_title">About</h2>
+I like https://example.com/myart and gaming.
+</div>
+<div class="panel" id="id_other">other stuff https://ads.example/track</div>
+<img src="https://graphics.gaiaonline.com/avatar2.png" />
+</body></html>"""
+
+
+def _fake_response(status, body, extra_headers=None):
+    if isinstance(body, str):
+        body = body.encode("utf-8")
+    hdrs = {"__raw_head__": b"HTTP/1.1 %d X\r\n\r\n" % status,
+           "__request_line__": "GET / HTTP/1.1",
+           "__request_headers__": [("Host", "www.gaiaonline.com")],
+           "__ip__": "127.0.0.1", "__final_url__": None}
+    if extra_headers:
+        hdrs.update(extra_headers)
+    return status, body, hdrs
+
+
+def test_extract_message_texts_isolates_post_bodies():
+    texts = gaiacore.extract_message_texts(FAKE_THREAD_PAGE_1)
+    assert len(texts) == 2
+    assert "First post" in texts[0]
+    assert "Second post" in texts[1]
+    print("test_core: extract_message_texts isolates real post bodies "
+          "from page chrome")
+
+
+def test_extract_outlinks_from_message_texts_only():
+    texts = gaiacore.extract_message_texts(FAKE_THREAD_PAGE_1)
+    outlinks = gaiacore.extract_outlinks(texts)
+    assert outlinks == ["https://example.com/ref"]
+    print("test_core: outlinks come only from real post text, not page "
+          "chrome, and [img] BBCode blocks (already captured as images) "
+          "don't leak in as broken outlinks")
+
+
+def test_extract_about_text():
+    about = gaiacore.extract_about_text(FAKE_PROFILE_PAGE)
+    assert "I like" in about
+    assert "other stuff" not in about
+    print("test_core: extract_about_text isolates the About panel from "
+          "other profile panels")
+
+
+FAKE_REAL_LOGIN_GATE_PAGE = """<html><head>
+<title>Log In | Gaia Online</title></head><body>
+<h2 class="headline-log-in loginheader"><span>Whoops! You must log in or
+sign up.</span></h2>
+<p>To access this part of the site, you must be a Gaia member.</p>
+</body></html>"""
+
+
+def test_detect_login_gate():
+    assert gaiacore.detect_login_gate(
+        "You must be logged in to view this forum.", None)
+    assert gaiacore.detect_login_gate(
+        "ok", "https://www.gaiaonline.com/login/?next=/forum/")
+    # The real, confirmed gate found live sampling the thread-id space:
+    # HTTP 401 with this exact page -- must be caught by status alone,
+    # since an operator shouldn't have to rely on exact wording matching
+    # forever if Gaia ever rewords the page.
+    assert gaiacore.detect_login_gate("anything at all", None, status=401)
+    assert gaiacore.detect_login_gate(FAKE_REAL_LOGIN_GATE_PAGE, None,
+                                      status=401)
+    assert gaiacore.detect_login_gate("Please log in before trying to post.",
+                                      None) is None
+    assert gaiacore.detect_login_gate("perfectly normal page", None,
+                                      status=200) is None
+    print("test_core: detect_login_gate recognizes explicit gate text, a "
+          "login-page redirect, AND the real confirmed HTTP 401 gate "
+          "status, and does not false-positive on the ordinary 'log in "
+          "to post' notice every forum shows")
+
+
+def test_archive_thread_login_gate_not_misreported_as_not_found():
+    """The critical case: a real login-gated thread returns HTTP 401 on
+    its very first page -- this must be reported as a detected gate, NOT
+    silently misclassified as a deleted/nonexistent thread, which would
+    defeat the entire point of checking for this at all."""
+    def fake_http_request(url, method="GET", **kw):
+        return _fake_response(401, FAKE_REAL_LOGIN_GATE_PAGE)
+
+    real = gaiacore.http_request
+    gaiacore.http_request = fake_http_request
+    try:
+        rec = gaiacore.archive_thread("/forum/x/y/t.999", tempfile.mkdtemp(),
+                                      warc=None, delay=0, log=lambda *_: None)
+    finally:
+        gaiacore.http_request = real
+    assert rec["status"] == "archived"
+    assert rec["login_gate"] is not None
+    assert "401" in rec["login_gate"]
+    print("test_core: a real login-gated thread (HTTP 401) is reported as "
+          "a detected gate, not misclassified as not_found")
+
+
+def test_archive_thread_accepts_bare_id():
+    """A bare numeric id (what the sequential-sweep seeder hands the
+    pipeline) resolves to the same real URL shape as a full slug path --
+    confirmed live that /forum/t.<id>_<offset>/ with no slug at all
+    301-redirects to the canonical URL exactly like the full path does."""
+    seen_urls = []
+
+    def fake_http_request(url, method="GET", **kw):
+        seen_urls.append(url)
+        if url.endswith("t.555_1/"):
+            return _fake_response(200, FAKE_THREAD_PAGE_1)
+        return _fake_response(200, FAKE_THREAD_PAGE_EMPTY)
+
+    real = gaiacore.http_request
+    gaiacore.http_request = fake_http_request
+    try:
+        rec = gaiacore.archive_thread("555", tempfile.mkdtemp(), warc=None,
+                                      delay=0, log=lambda *_: None)
+    finally:
+        gaiacore.http_request = real
+    assert rec["status"] == "archived"
+    assert seen_urls[0] == "https://www.gaiaonline.com/forum/t.555_1/"
+    print("test_core: archive_thread accepts a bare numeric thread id, "
+          "the same way the real site's /forum/t.<id>/ redirect does")
+
+
+def test_archive_thread_success():
+    def fake_http_request(url, method="GET", **kw):
+        if "_1/" in url:
+            return _fake_response(200, FAKE_THREAD_PAGE_1)
+        return _fake_response(200, FAKE_THREAD_PAGE_EMPTY)
+
+    real = gaiacore.http_request
+    gaiacore.http_request = fake_http_request
+    tmp = tempfile.mkdtemp()
+    try:
+        rec = gaiacore.archive_thread("/forum/x/y/t.555", tmp, warc=None,
+                                      delay=0, log=lambda *_: None)
+    finally:
+        gaiacore.http_request = real
+    assert rec["status"] == "archived"
+    assert rec["pages_fetched"] == 1
+    assert rec["outlinks"] == ["https://example.com/ref"]
+    assert len(rec["image_paths"]) == 1
+    print("test_core: archive_thread fetches a thread and stops at the "
+          "first page with no new post markers, without over-counting "
+          "that empty page as fetched")
+
+
+def test_archive_thread_not_found():
+    def fake_http_request(url, method="GET", **kw):
+        return _fake_response(200, FAKE_NOT_FOUND)
+
+    real = gaiacore.http_request
+    gaiacore.http_request = fake_http_request
+    try:
+        rec = gaiacore.archive_thread("/forum/x/y/t.999", tempfile.mkdtemp(),
+                                      warc=None, delay=0, log=lambda *_: None)
+    finally:
+        gaiacore.http_request = real
+    assert rec["status"] == "not_found"
+    print("test_core: archive_thread recognizes the real 404 page text")
+
+
+def test_archive_thread_page_cap():
+    calls = []
+
+    def fake_http_request(url, method="GET", **kw):
+        calls.append(url)
+        # Distinct content per call (a thread that genuinely never ends) --
+        # identical content would trip the duplicate-page stop instead of
+        # the page cap this test means to exercise.
+        return _fake_response(200, FAKE_THREAD_PAGE_1 + "<!-- %d -->" % len(calls))
+
+    real = gaiacore.http_request
+    gaiacore.http_request = fake_http_request
+    try:
+        rec = gaiacore.archive_thread("/forum/x/y/t.555", tempfile.mkdtemp(),
+                                      warc=None, delay=0, log=lambda *_: None,
+                                      max_pages=3)
+    finally:
+        gaiacore.http_request = real
+    assert rec["status"] == "archived_partial"
+    assert rec["pages_fetched"] == 3
+    print("test_core: a thread that never stops on its own is marked "
+          "'archived_partial' at the stated page cap, not silently "
+          "truncated and called 'archived'")
+
+
+def test_archive_forum_success_and_thread_discovery():
+    def fake_http_request(url, method="GET", **kw):
+        if "sequence=1" in url or "sequence=1&" in url:
+            return _fake_response(200, FAKE_FORUM_PAGE)
+        return _fake_response(200, FAKE_FORUM_PAGE_EMPTY)
+
+    real = gaiacore.http_request
+    gaiacore.http_request = fake_http_request
+    try:
+        rec = gaiacore.archive_forum("/forum/some-forum/f.42", tempfile.mkdtemp(),
+                                     warc=None, delay=0, log=lambda *_: None)
+    finally:
+        gaiacore.http_request = real
+    assert rec["status"] == "archived"
+    assert rec["thread_paths"] == [
+        "/forum/some-forum/topic-one/t.111",
+        "/forum/some-forum/topic-two/t.222",
+    ]
+    print("test_core: archive_forum discovers thread paths from its "
+          "topic listing and stops at 'No topics available'")
+
+
+def test_archive_profile_success():
+    def fake_http_request(url, method="GET", **kw):
+        if "mode=" in url:
+            return _fake_response(200, "<html>sub-page ok</html>")
+        return _fake_response(200, FAKE_PROFILE_PAGE)
+
+    real = gaiacore.http_request
+    gaiacore.http_request = fake_http_request
+    try:
+        rec = gaiacore.archive_profile("/profiles/x/1", tempfile.mkdtemp(),
+                                       warc=None, delay=0, log=lambda *_: None)
+    finally:
+        gaiacore.http_request = real
+    assert rec["status"] == "archived"
+    assert rec["has_comments_page"] is True
+    assert rec["has_friends_page"] is True
+    assert rec["outlinks"] == ["https://example.com/myart"]
+    print("test_core: archive_profile fetches the main page plus the real "
+          "comments/friends sub-pages, and only scans the About panel "
+          "for outlinks")
+
+
+def test_warc_output_shape():
+    def fake_http_request(url, method="GET", **kw):
+        if "_1/" in url:
+            return _fake_response(200, FAKE_THREAD_PAGE_1)
+        if "_16/" in url:
+            return _fake_response(200, FAKE_THREAD_PAGE_2)
+        return _fake_response(200, FAKE_THREAD_PAGE_EMPTY)
+
+    real = gaiacore.http_request
+    gaiacore.http_request = fake_http_request
+    tmp = tempfile.mkdtemp()
+    warc_path = os.path.join(tmp, "test.warc.gz")
+    warc = WarcWriter(warc_path, compress="gzip")
+    try:
+        gaiacore.archive_thread("/forum/x/y/t.555", tmp, warc=warc, delay=0,
+                                log=lambda *_: None)
+    finally:
+        gaiacore.http_request = real
+        warc.close()
+
+    import re as _re
+    records = list(warcutil.read_records(warc_path))
+    types = [_re.search(r"WARC-Type:\s*(\S+)", r[0]).group(1) for r in records]
+    # warcinfo, page1 response/request, page2(empty) response/request,
+    # 1 image response/request, 1 revisit (deduped second avatar),
+    # 1 outlinks resource
+    assert types.count("warcinfo") == 1
+    assert types.count("revisit") == 1
+    assert "resource" in types
+    print("test_core: archive_thread's WARC output includes a revisit "
+          "record for the deduped repeated image and an outlinks resource")
+
+
+def main():
+    test_extract_message_texts_isolates_post_bodies()
+    test_extract_outlinks_from_message_texts_only()
+    test_extract_about_text()
+    test_detect_login_gate()
+    test_archive_thread_login_gate_not_misreported_as_not_found()
+    test_archive_thread_accepts_bare_id()
+    test_archive_thread_success()
+    test_archive_thread_not_found()
+    test_archive_thread_page_cap()
+    test_archive_forum_success_and_thread_discovery()
+    test_archive_profile_success()
+    test_warc_output_shape()
+    print("test_core: all assertions passed")
+
+
+if __name__ == "__main__":
+    main()
