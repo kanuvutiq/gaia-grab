@@ -40,6 +40,38 @@ genuinely gated forum exists somewhere in the id space this project
 hasn't sampled, a real run surfaces it as a byproduct of normal operation,
 rather than relying on a necessarily-incomplete one-time manual survey.
 
+Broken signature/post images, and recovering them via the Wayback Machine
+--------------------------------------------------------------------------
+Two real, separately-confirmed findings, both about old images embedded in
+posts and signatures:
+
+1. Not every broken embedded image becomes a visible "broken image" icon
+   with a dead `<img src>` -- confirmed live, a real 2010 post
+   (t.63749529_5) shows `[URL=...][img]http://i.imgur.com/JJ0Mz.gif[/img]
+   [/URL]` as plain, literal, un-rendered text, exactly as the poster
+   themselves reported ("it shows up like this url when its really way
+   longer"). This happens because that post uses Gaia's simpler
+   announcement/"speech_bubble say" template, which (confirmed by
+   inspecting its real HTML) skips BBCode parsing entirely -- so the tag
+   is never turned into a real `<img>` element at all, and a `<img src>`
+   scan alone would never see that URL. `extract_image_urls` also matches
+   literal, still-bracketed `[img]url[/img]` text for exactly this case.
+2. Photobucket -- the single most common host for this era's embedded
+   signature/post images -- now blanket-denies every hotlinked fetch with
+   a flat HTTP 403 `AccessDenied`, confirmed live: not a watermark, not a
+   referer check, nothing a request header can work around. The
+   once-real community workarounds (`~original` suffix, `oi<n>` subdomain
+   prefix) reported in old forum threads were tested live here too and no
+   longer work either, confirmed. What *does* still often work: the
+   Wayback Machine, confirmed live to hold a real, raw, fetchable 2026
+   snapshot of a dead-today Photobucket URL pulled straight from one of
+   this project's own test threads. `fetch_image` falls back to it
+   (`archive.org`'s `available` API, then a raw `im_` fetch) whenever a
+   live fetch fails or returns non-200 -- not restricted to Photobucket by
+   hostname, since any other now-defunct host (Tinypic, ImageShack,
+   Fotki, ...) benefits the same way and there is no need to maintain a
+   host list to get this.
+
 No Flash content was found on any current page (profiles, threads, forum
 listings) in live testing -- avatars are now served as plain static PNG
 images (`https://a1cdn.gaiaonline.com/dress-up/avatar/...`), not rendered
@@ -106,6 +138,11 @@ LOGIN_GATE_STATUS = 401
 _INTERNAL_DOMAINS = ("gaiaonline.com",)
 _OUTLINK_RE = re.compile(r'https?://[^\s<>"\')\]]+')
 _IMG_SRC_RE = re.compile(r'<img[^>]+src="([^"]+)"', re.IGNORECASE)
+# Catches a real, confirmed case a <img src> scan alone misses entirely:
+# some post templates never turn [img]url[/img] BBCode into a real <img>
+# tag at all, leaving it as plain visible text -- see module docstring.
+_LEAKED_IMG_BBCODE_RE = re.compile(
+    r"\[img\]\s*(https?://.*?)\s*\[/img\]", re.IGNORECASE | re.DOTALL)
 _MESSAGE_CONTENT_RE = re.compile(
     r'<div class="messagecontent clearfix">(.*?)</div>\s*</div>\s*</div>',
     re.DOTALL)
@@ -280,7 +317,34 @@ def detect_login_gate(text, final_url, status=None):
 
 
 def extract_image_urls(html_text):
-    return list(dict.fromkeys(_IMG_SRC_RE.findall(html_text)))
+    urls = list(_IMG_SRC_RE.findall(html_text))
+    urls.extend(_LEAKED_IMG_BBCODE_RE.findall(html_text))
+    return list(dict.fromkeys(urls))
+
+
+WAYBACK_AVAILABLE_API = "https://archive.org/wayback/available?url=%s"
+
+
+def _fetch_via_wayback(url, log):
+    """See module docstring (`Broken signature/post images...`). Returns
+    (status, body, hdrs) in the same shape as http_request, or None if the
+    Wayback Machine has no usable copy either."""
+    try:
+        api_url = WAYBACK_AVAILABLE_API % urllib.parse.quote(url, safe="")
+        status, body, _ = http_request(api_url, timeout=15, retries=1)
+        if status != 200:
+            return None
+        import json
+        meta = json.loads(body.decode("utf-8", "replace"))
+        snap = (meta.get("archived_snapshots") or {}).get("closest")
+        if not snap or not snap.get("available"):
+            return None
+        raw_url = "https://web.archive.org/web/%sim_/%s" % (
+            snap["timestamp"], url)
+        return http_request(raw_url, timeout=30, retries=2)
+    except Exception as exc:
+        log("  wayback fallback failed for %s: %s" % (url, exc))
+        return None
 
 
 def fetch_image(url, out_dir, out_name, warc, log, seen_images=None):
@@ -310,11 +374,27 @@ def fetch_image(url, out_dir, out_name, warc, log, seen_images=None):
         status, body, hdrs = http_request(url, timeout=15, retries=2)
     except Exception as exc:
         log("  image fetch failed %s: %s" % (url, exc))
-        return None
+        status, body, hdrs = None, None, None
+    if status == 200:
+        date_id = _record(warc, "response", url, body, hdrs,
+                          hdrs.get("Content-Type", "image/jpeg"))
+    else:
+        if status is not None:
+            # Preserve the real failure (e.g. Photobucket's flat 403
+            # AccessDenied) before trying to recover the actual bytes some
+            # other way -- see module docstring.
+            _record(warc, "response", url, body, hdrs,
+                   hdrs.get("Content-Type", "text/plain"))
+        wb = _fetch_via_wayback(url, log)
+        if wb is None:
+            return None
+        wb_status, body, hdrs = wb
+        if wb_status != 200:
+            return None
+        log("  recovered %s via the Wayback Machine" % url)
+        date_id = _record(warc, "response", hdrs.get("__final_url__") or url,
+                          body, hdrs, hdrs.get("Content-Type", "image/jpeg"))
     ctype = hdrs.get("Content-Type", "image/jpeg")
-    date_id = _record(warc, "response", url, body, hdrs, ctype)
-    if status != 200:
-        return None
     if seen_images is not None and date_id:
         seen_images[url] = {"date": date_id[0],
                            "digest": warcutil.sha1_digest(body)}

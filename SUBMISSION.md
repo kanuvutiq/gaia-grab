@@ -107,6 +107,28 @@ correction, not folded quietly into the scope as if it had been found the
 first time -- the same standard of honesty this document holds the rest
 of its claims to.
 
+## 2b. Broken signature/post images: caught, and recovered where possible
+
+The operator also asked specifically about "old gaia online signatures
+[that] often contain broken embedded image links rendered as plain text,"
+and that Photobucket-class images be saved as "the non-watermarked, full
+version." Both checked live and real:
+
+* A real 2010 post (`t.63749529_5`) shows `[img]http://i.imgur.com/
+  JJ0Mz.gif[/img]` as plain, un-rendered text -- confirmed by inspecting
+  its actual HTML: that post uses a Gaia template that skips BBCode
+  parsing entirely, so the tag never becomes a real `<img>` element. A
+  plain `<img src>` scan would never see it; `extract_image_urls` now also
+  matches bracketed `[img]url[/img]` text directly, confirmed live to pick
+  up that exact URL.
+* Photobucket now blanket-denies every hotlinked fetch with a flat HTTP
+  403 `AccessDenied` -- confirmed live, including testing the once-real
+  `~original`/`oi<n>` community workarounds, neither of which still works.
+  `fetch_image` now falls back to the **Wayback Machine** on any
+  failed/non-200 fetch, confirmed live to recover a real, full-resolution,
+  176KB original from a dead-today Photobucket URL pulled from this
+  project's own test data -- not restricted to Photobucket by hostname.
+
 ## 3. Corpus size: a real estimate, not a guess
 
 Methodology: 40 uniform-random thread ids sampled from `[1, 120000000]`
@@ -129,7 +151,7 @@ stated plainly rather than minimized.
 ## 4. Test status
 
 ```
-$ python3 tests/test_core.py      # 12 assertions, all pass
+$ python3 tests/test_core.py      # 17 assertions, all pass
 $ python3 tests/test_pipeline.py  # 8 assertions, all pass
 ```
 
@@ -168,6 +190,14 @@ Worth stating plainly, since they directly affected correctness:
 * **A URL-encoding bug** (same class as tstorage.info's own, found and
   fixed earlier this session): old, often Photobucket-hosted, image URLs
   with literal unencoded spaces crashed the fetch outright. Fixed.
+* **An entire class of embedded images invisible to a `<img src>` scan**:
+  some post templates leave `[img]url[/img]` BBCode un-rendered as plain
+  text (§2b) -- a real, confirmed case this project would otherwise have
+  silently missed, not a hypothetical edge case. Fixed.
+* **No recovery path for images on hosts that now flatly deny hotlinking**
+  (Photobucket, confirmed live, §2b): previously these just failed and
+  were lost. Fixed via a Wayback Machine fallback, confirmed live to
+  recover real, full-resolution bytes.
 
 ## 6. Still open
 

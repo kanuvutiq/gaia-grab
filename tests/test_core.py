@@ -92,6 +92,72 @@ def test_extract_about_text():
           "other profile panels")
 
 
+# A real, confirmed case (t.63749529_5, Aug 2010): some post templates
+# (Gaia's simpler "speech_bubble say" announcement style) skip BBCode
+# parsing entirely, so [img]url[/img] is never turned into a real <img>
+# tag -- it just sits in the page as plain, readable text.
+FAKE_UNRENDERED_SIG_POST = """<html><body>
+<div class="speech_bubble say"><div class="content">
+[URL=http://www.mybannermaker.com][img]http://i.imgur.com/JJ0Mz.gif[/img][/URL]
+i tried to put this in my sig but it wouldnt work</div></div>
+<div class="content">[img]Image[/img] just a BBCode-syntax example, not a URL</div>
+</body></html>"""
+
+
+def test_extract_image_urls_catches_leaked_bbcode():
+    urls = gaiacore.extract_image_urls(FAKE_UNRENDERED_SIG_POST)
+    assert "http://i.imgur.com/JJ0Mz.gif" in urls
+    # A literal BBCode syntax example with no real URL must not be treated
+    # as an image to fetch.
+    assert not any("Image" in u for u in urls)
+    print("test_core: extract_image_urls also catches [img]url[/img] BBCode "
+          "a post template left as plain unrendered text")
+
+
+def test_fetch_image_falls_back_to_wayback_machine():
+    """Photobucket (and other now-defunct free image hosts common in old
+    signatures) blanket-deny every direct hotlink fetch today -- confirmed
+    live, see module docstring. fetch_image must recover the real bytes
+    from the Wayback Machine when that happens, rather than just giving up."""
+    calls = []
+
+    def fake_http_request(url, method="GET", **kw):
+        calls.append(url)
+        if url.startswith("https://archive.org/wayback/available"):
+            import json
+            return _fake_response(200, json.dumps({
+                "archived_snapshots": {"closest": {
+                    "status": "200", "available": True,
+                    "timestamp": "20160101000000",
+                    "url": "http://web.archive.org/web/20160101000000/"
+                          "http://i97.photobucket.com/dead.jpg"}}}))
+        if "web.archive.org" in url:
+            return _fake_response(200, b"\xff\xd8\xff-fake-jpeg-bytes",
+                                  {"Content-Type": "image/jpeg"})
+        # The live host itself: a flat deny, same shape as Photobucket's
+        # real response today.
+        return _fake_response(403, b"<Error><Code>AccessDenied</Code></Error>",
+                              {"Content-Type": "application/xml"})
+
+    real = gaiacore.http_request
+    gaiacore.http_request = fake_http_request
+    tmp = tempfile.mkdtemp()
+    try:
+        path = gaiacore.fetch_image("http://i97.photobucket.com/dead.jpg",
+                                    tmp, "recovered", warc=None,
+                                    log=lambda *_: None)
+    finally:
+        gaiacore.http_request = real
+    assert path is not None
+    assert path.endswith(".jpg")
+    with open(path, "rb") as fh:
+        assert fh.read() == b"\xff\xd8\xff-fake-jpeg-bytes"
+    assert any(c.startswith("https://archive.org/wayback/available")
+              for c in calls)
+    print("test_core: fetch_image recovers the real bytes from the Wayback "
+          "Machine when the live host flatly denies the fetch")
+
+
 FAKE_REAL_LOGIN_GATE_PAGE = """<html><head>
 <title>Log In | Gaia Online</title></head><body>
 <h2 class="headline-log-in loginheader"><span>Whoops! You must log in or
@@ -187,7 +253,10 @@ def test_archive_thread_success():
     assert rec["status"] == "archived"
     assert rec["pages_fetched"] == 1
     assert rec["outlinks"] == ["https://example.com/ref"]
-    assert len(rec["image_paths"]) == 1
+    # The real <img src> avatar, AND the un-rendered [img]...[/img] BBCode
+    # text in the same post (see test_extract_image_urls_catches_leaked_bbcode)
+    # -- both are real fetch targets.
+    assert len(rec["image_paths"]) == 2
     print("test_core: archive_thread fetches a thread and stops at the "
           "first page with no new post markers, without over-counting "
           "that empty page as fetched")
@@ -379,6 +448,8 @@ def main():
     test_extract_message_texts_isolates_post_bodies()
     test_extract_outlinks_from_message_texts_only()
     test_extract_about_text()
+    test_extract_image_urls_catches_leaked_bbcode()
+    test_fetch_image_falls_back_to_wayback_machine()
     test_detect_login_gate()
     test_archive_thread_login_gate_not_misreported_as_not_found()
     test_extract_tank_comments()

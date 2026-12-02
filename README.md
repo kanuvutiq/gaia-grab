@@ -102,6 +102,40 @@ both robots.txt-disallowed and, confirmed live, shows the real login-gate
 page even to an anonymous Googlebot request -- a genuine, confirmed,
 out-of-reach gap, not an oversight.
 
+## Broken signature/post images: caught, and recovered where possible
+
+Two separate, real, confirmed findings about old images embedded in posts
+and signatures -- raised by the operator who commissioned this project
+("old gaia online signatures often contain broken embedded image links
+rendered as plain text... ensure these are saved properly"):
+
+1. **Not every broken image is a dead `<img src>`.** Confirmed live, a
+   real 2010 post (`t.63749529_5`) shows
+   `[URL=...][img]http://i.imgur.com/JJ0Mz.gif[/img][/URL]` as plain,
+   literal, un-rendered text -- exactly as the original poster themselves
+   reported ("it shows up like this url when its really way longer").
+   That post uses Gaia's simpler announcement/"speech_bubble say"
+   template, which (confirmed by inspecting its real HTML) skips BBCode
+   parsing entirely, so the tag never becomes a real `<img>` element a
+   plain `<img src>` scan would ever see. `extract_image_urls` also
+   matches literal, still-bracketed `[img]url[/img]` text for this case,
+   confirmed live to pick up that exact imgur URL.
+2. **Photobucket -- the single most common host for this era's embedded
+   images -- now blanket-denies every hotlinked fetch** with a flat HTTP
+   403 `AccessDenied`, confirmed live: not a watermark, not a referer
+   check, nothing a request header works around. The once-real community
+   workarounds (`~original` suffix, `oi<n>` subdomain prefix) were tested
+   live here too and no longer work either. What still often works: the
+   **Wayback Machine**, confirmed live to hold a real, raw, fetchable
+   snapshot of a dead-today Photobucket URL pulled from one of this
+   project's own test threads (176KB recovered, full resolution, not a
+   placeholder). `fetch_image` falls back to it automatically on any
+   failed/non-200 fetch -- not restricted to Photobucket by hostname,
+   since any other now-defunct host (Tinypic, ImageShack, Fotki, ...)
+   benefits the same way. The original failed fetch is still recorded in
+   the WARC too (the real, honest fact that the live site denies it
+   today), alongside the successfully recovered copy.
+
 ## "AJAX" content that IS captured
 
 Profile comments and friends lists are not shown in full on a user's main
