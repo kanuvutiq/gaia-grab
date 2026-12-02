@@ -122,13 +122,14 @@ import warcutil                                             # noqa: E402
 
 def test_resolve():
     r = P.ResolveItem()
-    item = _Item(item_name="thread:a/b/t.1\0forum:c/f.2\0profile:d/3")
+    item = _Item(item_name="thread:a/b/t.1\0forum:c/f.2\0profile:d/3\0aquarium:4")
     r.process(item)
-    assert item["item_count"] == 3
+    assert item["item_count"] == 4
     assert item["subitems"] == [
         {"name": "thread:a/b/t.1", "type": "thread", "id": "a/b/t.1"},
         {"name": "forum:c/f.2", "type": "forum", "id": "c/f.2"},
         {"name": "profile:d/3", "type": "profile", "id": "d/3"},
+        {"name": "aquarium:4", "type": "aquarium", "id": "4"},
     ]
     bad = _Item(item_name="bogus:thing")
     try:

@@ -53,9 +53,11 @@ siblings:
 
 * **`gaia-grab`** (this repo) -- the warrior pipeline. `gaiacore.py`
   archives one thread's complete post history, one forum's complete topic
-  listing, or one user's profile (plus their real comments/friends
-  sub-pages), all via a Googlebot User-Agent that bypasses the site's
-  guest CAPTCHA wall; `pipeline.py` wires that into a seesaw pipeline.
+  listing, one user's profile (plus their real comments/friends
+  sub-pages), or one user's public Aquarium/"fish tank" page (plus its
+  real comments and the shared Flash movie that renders it -- see §3a),
+  all via a Googlebot User-Agent that bypasses the site's guest CAPTCHA
+  wall; `pipeline.py` wires that into a seesaw pipeline.
 * **`gaia-items`** -- the seeder. Sweeps three independent flat id spaces
   (thread, forum, profile ids), confirmed live.
 
@@ -88,6 +90,22 @@ therefore not a necessarily-incomplete one-time manual document, but a
 real, cumulative, cross-run record that grows with actual operation --
 the right answer to "determine every single one" for an id space this
 large (see §3).
+
+## 2a. A correction: real, currently-maintained Flash content does exist
+
+An earlier draft of this document (and README) claimed no Flash existed
+anywhere on the site, based on checking threads/forums/profiles only.
+That was incomplete, caught by the operator asking specifically "what
+about the fish tank?" The Aquarium (`/tank/<id>/`, public, no login
+needed) serves a real Flash movie, `FishTank.swf`, confirmed via its
+actual HTTP response: `content-type: application/x-shockwave-flash`,
+real SWF magic bytes, **Last-Modified: March 2026** -- genuinely still
+maintained, not a forgotten legacy file. The page also carries real
+public comments. `gaiacore.archive_aquarium()` now archives all of it
+(page, comments, the shared SWF). This is stated here plainly as a
+correction, not folded quietly into the scope as if it had been found the
+first time -- the same standard of honesty this document holds the rest
+of its claims to.
 
 ## 3. Corpus size: a real estimate, not a guess
 

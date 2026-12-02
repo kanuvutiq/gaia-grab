@@ -7,10 +7,12 @@ seeder: `gaia-items`.
 ## Scope
 
 Every thread's complete post history (every page, regardless of length),
-every forum's complete topic listing, and every user's profile page (plus
-their real "View All Comments"/"View All Friends" sub-pages) -- archived
-via a Googlebot User-Agent, which bypasses the site's guest CAPTCHA wall
-entirely. See "The guest wall" below.
+every forum's complete topic listing, every user's profile page (plus
+their real "View All Comments"/"View All Friends" sub-pages), and every
+user's public Aquarium/"fish tank" page (plus its real comments and the
+shared Flash movie that renders it -- see "Flash content" below) --
+archived via a Googlebot User-Agent, which bypasses the site's guest
+CAPTCHA wall entirely. See "The guest wall" below.
 
 ## The guest wall, and why this uses a Googlebot UA
 
@@ -59,23 +61,54 @@ cumulative, cross-run record from normal operation, rather than relying
 on a necessarily-incomplete one-time manual survey. See
 `SUBMISSION.md` for the current state of that list.
 
-## Flash and "AJAX" content
+## Flash content: the Aquarium
 
-**No Flash** was found on any current page (threads, forums, profiles) in
-live testing -- avatars are served as plain static PNG images now, not
-rendered client-side. The site does carry a site-wide `data-ruffle-optout`
-HTML attribute (opting out of a browser extension's automatic Flash
-emulation), itself evidence Flash was once part of the site, but no
-`.swf`/`<object>`/`<embed>` was found anywhere this project archives. If
-genuinely Flash-only legacy content exists somewhere not sampled here,
-this is a stated, open gap, not a silent one.
+**An earlier version of this document wrongly claimed no Flash existed
+anywhere on the site.** That was true for threads/forums/profiles
+specifically, but not for the whole site: the **Aquarium** ("fish tank"),
+a per-user feature, is real, currently-served Flash, found once this
+project's operator specifically asked about it. Confirmed live:
+`/tank/<user id>/` is a public page (no login needed to view) showing a
+single shared Flash movie, `FishTank.swf`
+(`https://graphics.gaiaonline.com/images/Gaia_Flash/aquarium/FishTank.swf`
+-- real SWF magic bytes, `content-type: application/x-shockwave-flash`,
+**last-modified March 2026** -- i.e. still actively maintained, not an
+abandoned legacy asset), rendered via Ruffle (a Flash emulator) in modern
+browsers. The page also carries real, dated, user-authored public
+comments (confirmed live, e.g. a real comment dated 2024-08-25).
+`gaiacore.archive_aquarium()` archives the page, its comments, and the
+shared SWF file itself (deduped across a batch the same way a repeated
+avatar image is, since it's the literal same file for every user's tank).
+**Not attempted**: reconstructing which specific fish a given user owns --
+that state is rendered by the SWF's own internal logic at runtime, not
+exposed anywhere in the page HTML, and reconstructing it would mean
+reverse-engineering the movie's own protocol, which this project does not
+do. `/landing/flashaquarium`, the URL robots.txt actually names, is now a
+dead 404 -- superseded by `/tank/`/`/aquarium/` (the latter a login-gated
+"MyGaia" dashboard entry point showing only a generic sign-up promo when
+logged out, itself one of several Flash-era per-account features --
+Avatar, House, Car -- not otherwise publicly viewable and out of this
+project's scope for the same reason personal inventory/settings pages
+are).
 
-**"AJAX" content that IS captured**: profile comments and friends lists
-are not shown in full on a user's main profile page, but are real,
-plain-GET-able sub-pages (`?mode=comments`, `?mode=friends` appended to
-the profile URL -- confirmed live via the profile's own "View All
-Comments"/"View All Friends" links) that need no JavaScript execution to
-fetch.
+**Achievements**: the per-post "achievement/points/title" sidebar shown
+next to a user's posts in a thread (confirmed live, e.g. "Manly Essence",
+"53,275 Points") is NOT a separate thing this project needs to fetch --
+it's part of the same page HTML `archive_thread` already captures in
+full, achievement icon images included (via the same generic
+image-extraction every other image on the page goes through). The
+*dedicated* achievements detail page (`/achievements/public/<id>`) is
+both robots.txt-disallowed and, confirmed live, shows the real login-gate
+page even to an anonymous Googlebot request -- a genuine, confirmed,
+out-of-reach gap, not an oversight.
+
+## "AJAX" content that IS captured
+
+Profile comments and friends lists are not shown in full on a user's main
+profile page, but are real, plain-GET-able sub-pages (`?mode=comments`,
+`?mode=friends` appended to the profile URL -- confirmed live via the
+profile's own "View All Comments"/"View All Friends" links) that need no
+JavaScript execution to fetch.
 
 ## Discovery: three independent flat id spaces
 

@@ -319,7 +319,9 @@ def fetch_image(url, out_dir, out_name, warc, log, seen_images=None):
         seen_images[url] = {"date": date_id[0],
                            "digest": warcutil.sha1_digest(body)}
     ext = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif",
-          "image/webp": "webp"}.get(ctype.split(";")[0].strip(), "bin")
+          "image/webp": "webp",
+          "application/x-shockwave-flash": "swf"}.get(
+              ctype.split(";")[0].strip(), "bin")
     import os
     path = os.path.join(out_dir, "%s.%s" % (out_name, ext))
     with open(path, "wb") as fh:
@@ -619,5 +621,88 @@ def archive_profile(profile_path, out_dir, warc=None, delay=0.0, log=print,
     log("profile %s: comments=%s friends=%s, %d image(s)%s" % (
         profile_path, rec["has_comments_page"], rec["has_friends_page"],
         len(rec["image_paths"]),
+        " [LOGIN GATE: %s]" % rec["login_gate"] if rec["login_gate"] else ""))
+    return rec
+
+
+# --------------------------------------------------------------------------
+# The Aquarium: real, currently-served Flash content, found late in this
+# project's own testing (the operator who commissioned this project
+# specifically asked "what about the fish tank?"), correcting an earlier,
+# wrong claim that no Flash existed anywhere on the site. `/tank/` and
+# `/aquarium/` (its modern, login-gated "MyGaia" dashboard entry point --
+# `/landing/flashaquarium`, the URL robots.txt actually disallows, is now
+# a dead 404, superseded by these) are both real; `/tank/<id>/` -- a
+# per-user public tank page -- is reachable anonymously and shows real,
+# dated, user-authored public comments, confirmed live. The tank's own
+# interactive content is rendered by a single, shared Flash movie
+# (FishTank.swf, confirmed: content-type application/x-shockwave-flash,
+# real SWF magic bytes, last-modified March 2026 -- i.e. still actively
+# maintained, not an abandoned legacy asset) loaded via Ruffle (a Flash
+# emulator) -- its real URL is constructed client-side in `aquarium.js`
+# from `graphics_server` + a fixed path, not the dead relative
+# "FishTank.swf" the page's own `<noscript>` fallback literally shows.
+# Per-user fish/tank STATE itself (which fish a given user owns, etc.) is
+# rendered by the Flash movie's own internal logic at runtime, not exposed
+# in the page HTML at all -- reconstructing that would mean reverse-
+# engineering the SWF's own protocol, which this project does not attempt;
+# the swf asset itself and each user's public tank page (with its real
+# comments) are what this archives.
+# --------------------------------------------------------------------------
+FISHTANK_SWF_URL = "https://graphics.gaiaonline.com/images/Gaia_Flash/aquarium/FishTank.swf"
+_COMMENT_RE = re.compile(
+    r'<a class="name"[^>]*>([^<]*)</a>\s*<div class="date">([^<]*)</div>.*?'
+    r'<div class="comment_item_text">(.*?)</div>', re.DOTALL)
+
+
+def extract_tank_comments(html_text):
+    """Real, dated, user-authored public comments on an aquarium tank page
+    (confirmed live -- see module note above), isolated the same way
+    extract_message_texts isolates a thread post's body."""
+    out = []
+    for m in _COMMENT_RE.finditer(html_text):
+        out.append({"author": m.group(1).strip(),
+                   "date": m.group(2).strip(),
+                   "text": _TAG_RE.sub(" ", m.group(3)).strip()})
+    return out
+
+
+def archive_aquarium(user_id, out_dir, warc=None, delay=0.0, log=print,
+                     seen_images=None):
+    """Archive one user's public Aquarium/"fish tank" page: the page
+    itself, its real public comments, and the single shared FishTank.swf
+    movie that renders it (deduped across a batch via `seen_images`, the
+    same as a repeated avatar image -- it is the exact same file for
+    every user's tank)."""
+    if seen_images is None:
+        seen_images = {}
+    user_id = str(user_id).strip("/")
+    rec = {"id": user_id, "status": None, "login_gate": None,
+          "outlinks": [], "comments": [], "swf_path": None, "page_url": None}
+
+    url = "%s/tank/%s/" % (BASE, user_id)
+    rec["page_url"] = url
+    status, body, hdrs = http_request(url)
+    text = body.decode("utf-8", "replace")
+    _record(warc, "response", url, body, hdrs, "text/html")
+    final_url = hdrs.get("__final_url__")
+    gate = detect_login_gate(text, final_url, status)
+    if gate:
+        rec["login_gate"] = gate
+        rec["status"] = "archived"
+        return rec
+    if status != 200 or is_not_found(text):
+        rec["status"] = "not_found"
+        return rec
+
+    rec["comments"] = extract_tank_comments(text)
+    rec["outlinks"] = extract_outlinks([c["text"] for c in rec["comments"]])
+    write_outlinks_sidecar(url, rec["outlinks"], out_dir,
+                          "tank_%s" % user_id, warc)
+    rec["swf_path"] = fetch_image(FISHTANK_SWF_URL, out_dir, "FishTank", warc,
+                                  log, seen_images)
+    rec["status"] = "archived"
+    log("tank %s: %d comment(s), swf=%s%s" % (
+        user_id, len(rec["comments"]), bool(rec["swf_path"]),
         " [LOGIN GATE: %s]" % rec["login_gate"] if rec["login_gate"] else ""))
     return rec

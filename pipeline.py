@@ -13,6 +13,12 @@ Item names (as handed out by the tracker):
     profile:<path>   one user's profile page, plus their real "View All
                      Comments"/"View All Friends" sub-pages -- <path> e.g.
                      "acheronwrayth/30746229"
+    aquarium:<id>    one user's public Aquarium/"fish tank" page, its real
+                     public comments, and the single shared FishTank.swf
+                     movie that renders it -- real, currently-maintained
+                     Flash content (see gaiacore.py's module docstring for
+                     why this exists as its own item type, found late in
+                     this project's own testing)
 
 An ordinary request to gaiaonline.com meets an AWS WAF CAPTCHA challenge;
 a Googlebot User-Agent bypasses it entirely and reaches the real page --
@@ -154,10 +160,10 @@ class ResolveItem(SimpleTask):
             raise Exception("empty item_name")
         subitems = []
         for name in names:
-            m = re.match(r"^(thread|forum|profile):(.+)$", name)
+            m = re.match(r"^(thread|forum|profile|aquarium):(.+)$", name)
             if not m:
                 raise Exception("Unknown item type in %r (expected "
-                                "thread:/forum:/profile:<path>)" % name)
+                                "thread:/forum:/profile:/aquarium:<path>)" % name)
             subitems.append({"name": name, "type": m.group(1), "id": m.group(2)})
         item["subitems"] = subitems
         item["item_count"] = len(subitems)
@@ -206,6 +212,9 @@ def _result_summary(d):
         out["images_count"] = len(rec.get("image_paths") or [])
         out["has_comments_page"] = rec.get("has_comments_page")
         out["has_friends_page"] = rec.get("has_friends_page")
+    elif d["type"] == "aquarium":
+        out["comments_count"] = len(rec.get("comments") or [])
+        out["swf_fetched"] = bool(rec.get("swf_path"))
     return out
 
 
@@ -213,6 +222,7 @@ ARCHIVE_FN = {
     "thread": gaiacore.archive_thread,
     "forum": gaiacore.archive_forum,
     "profile": gaiacore.archive_profile,
+    "aquarium": gaiacore.archive_aquarium,
 }
 
 
@@ -267,7 +277,7 @@ class ArchiveItem(SimpleTask):
                 # far has tripped this, but every item this pipeline ever
                 # processes is checked anyway, and any real hit is
                 # recorded here as a byproduct of normal operation.
-                if rec.get("login_gate") and sub["type"] in ("forum", "thread"):
+                if rec.get("login_gate") and sub["type"] in ("forum", "thread", "aquarium"):
                     gated_forums.append("%s: %s" % (sub["name"], rec["login_gate"]))
                 done.append({"name": sub["name"], "type": sub["type"], "record": rec})
                 time.sleep(DELAY)

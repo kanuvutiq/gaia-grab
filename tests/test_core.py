@@ -277,6 +277,71 @@ def test_archive_profile_success():
           "for outlinks")
 
 
+FAKE_TANK_PAGE = """<html><body>
+<div id="comment_list">
+<li><div class="comment_item_head"></div>
+<div class="comment_item_body">
+<div class="comment_item_detail">
+<a class="name" href="#">NumbOfWhy</a>
+<div class="date">2024-08-25</div>
+</div>
+<div class="comment_item_text">NOW check https://example.com/fish</div>
+</div></li>
+</body></html>"""
+
+
+def test_extract_tank_comments():
+    comments = gaiacore.extract_tank_comments(FAKE_TANK_PAGE)
+    assert len(comments) == 1
+    assert comments[0]["author"] == "NumbOfWhy"
+    assert comments[0]["date"] == "2024-08-25"
+    assert "NOW check" in comments[0]["text"]
+    print("test_core: extract_tank_comments reads real, dated, "
+          "user-authored comments off an aquarium tank page")
+
+
+def test_archive_aquarium_success():
+    def fake_http_request(url, method="GET", **kw):
+        if url.endswith("FishTank.swf"):
+            return _fake_response(
+                200, b"CWS fake swf bytes",
+                {"Content-Type": "application/x-shockwave-flash"})
+        return _fake_response(200, FAKE_TANK_PAGE)
+
+    real = gaiacore.http_request
+    gaiacore.http_request = fake_http_request
+    tmp = tempfile.mkdtemp()
+    try:
+        rec = gaiacore.archive_aquarium("30746229", tmp, warc=None, delay=0,
+                                        log=lambda *_: None)
+    finally:
+        gaiacore.http_request = real
+    assert rec["status"] == "archived"
+    assert len(rec["comments"]) == 1
+    assert rec["outlinks"] == ["https://example.com/fish"]
+    assert rec["swf_path"] is not None
+    assert os.path.exists(rec["swf_path"])
+    print("test_core: archive_aquarium fetches the tank page, its real "
+          "comments, and the shared FishTank.swf movie")
+
+
+def test_archive_aquarium_login_gate():
+    def fake_http_request(url, method="GET", **kw):
+        return _fake_response(401, FAKE_REAL_LOGIN_GATE_PAGE)
+
+    real = gaiacore.http_request
+    gaiacore.http_request = fake_http_request
+    try:
+        rec = gaiacore.archive_aquarium("999", tempfile.mkdtemp(), warc=None,
+                                        delay=0, log=lambda *_: None)
+    finally:
+        gaiacore.http_request = real
+    assert rec["status"] == "archived"
+    assert rec["login_gate"] is not None
+    print("test_core: archive_aquarium detects the same real login gate "
+          "as threads/forums/profiles")
+
+
 def test_warc_output_shape():
     def fake_http_request(url, method="GET", **kw):
         if "_1/" in url:
@@ -316,6 +381,9 @@ def main():
     test_extract_about_text()
     test_detect_login_gate()
     test_archive_thread_login_gate_not_misreported_as_not_found()
+    test_extract_tank_comments()
+    test_archive_aquarium_success()
+    test_archive_aquarium_login_gate()
     test_archive_thread_accepts_bare_id()
     test_archive_thread_success()
     test_archive_thread_not_found()
