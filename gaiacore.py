@@ -292,6 +292,25 @@ def is_not_found(text):
     return bool(NOT_FOUND_RE.search(text))
 
 
+# A real, separate bug found late in this project's own testing (the same
+# investigation that found the Aquarium's own always-200 not-found flaw
+# above): /profiles/<id>/ for a nonexistent id ALSO returns a plain HTTP
+# 200, confirmed live -- not the clean "no page here"/"error 404" text
+# is_not_found() looks for, but a generic `<title>General Error | Gaia
+# Online</title>` error page. Checked by title specifically (not folded
+# into the generic NOT_FOUND_RE, which is also used on thread/forum pages
+# where "general error" could plausibly appear as ordinary user-written
+# text and cause a false not-found) -- without this, archive_profile
+# would have wrongly marked every single nonexistent profile id in the
+# entire id space as "archived" instead of "not_found".
+_PROFILE_GENERAL_ERROR_TITLE_RE = re.compile(
+    r"<title>\s*General Error\s*\|", re.IGNORECASE)
+
+
+def is_profile_not_found(text):
+    return bool(_PROFILE_GENERAL_ERROR_TITLE_RE.search(text))
+
+
 def detect_login_gate(text, final_url, status=None):
     """Returns the matched signal string, or None.
 
@@ -660,7 +679,7 @@ def archive_profile(profile_path, out_dir, warc=None, delay=0.0, log=print,
         rec["login_gate"] = gate
         rec["status"] = "archived"
         return rec
-    if status != 200 or is_not_found(text):
+    if status != 200 or is_not_found(text) or is_profile_not_found(text):
         rec["status"] = "not_found"
         return rec
 
@@ -690,6 +709,24 @@ def archive_profile(profile_path, out_dir, warc=None, delay=0.0, log=print,
         _record(warc, "response", sub_url, b, h, "text/html")
         if s == 200 and not is_not_found(t):
             rec[key] = True
+            # The sub-page's own HTML (commenters'/friends' names, dates,
+            # avatar <img> URLs as text) was already in the WARC via the
+            # _record call above -- but the avatar IMAGE BYTES themselves
+            # were not actually being fetched, unlike every other image on
+            # every other page type this project archives. Confirmed real
+            # on a live profile: a comments page routinely embeds a dozen+
+            # distinct commenter avatar images. Fixed: scanned exactly the
+            # same way the main profile page's own images are.
+            for img_url in extract_image_urls(t):
+                name = "profile_%s_%s_img%d" % (
+                    re.sub(r"[^\w]", "_", profile_path), mode,
+                    len(rec["image_paths"]))
+                path = fetch_image(img_url, out_dir, name, warc, log,
+                                   seen_images)
+                if path:
+                    rec["image_paths"].append(path)
+                if delay:
+                    time.sleep(delay)
         if delay:
             time.sleep(delay)
 
@@ -747,42 +784,460 @@ def extract_tank_comments(html_text):
     return out
 
 
+AQUARIUM_PAGE_MARKER = '<body id="tank">'
+
+
 def archive_aquarium(user_id, out_dir, warc=None, delay=0.0, log=print,
-                     seen_images=None):
+                     seen_images=None, max_pages=None):
     """Archive one user's public Aquarium/"fish tank" page: the page
-    itself, its real public comments, and the single shared FishTank.swf
-    movie that renders it (deduped across a batch via `seen_images`, the
-    same as a repeated avatar image -- it is the exact same file for
-    every user's tank)."""
+    itself, its real public comments (paginated -- confirmed live, a
+    second comment page at `/tank/<id>/2` real and distinct, NOT a
+    duplicate the way an over-the-end forum/thread page is), and the
+    single shared FishTank.swf movie that renders it (deduped across a
+    batch via `seen_images`, the same as a repeated avatar image -- it is
+    the exact same file for every user's tank).
+
+    Existence is checked via `AQUARIUM_PAGE_MARKER`, NOT status/is_not_
+    found: confirmed live that `/tank/<id>/` returns a plain HTTP 200 for
+    ANY id at all, real or not -- an invalid id is served the generic
+    site homepage (title "Gaia Online", none of the real tank page's own
+    markers) under the same URL rather than any kind of distinct 404.
+    Without this check every single id in the id space would have been
+    wrongly marked "archived" instead of "not_found"."""
     if seen_images is None:
         seen_images = {}
+    if max_pages is None:
+        max_pages = MAX_PAGES_PER_ITEM
     user_id = str(user_id).strip("/")
     rec = {"id": user_id, "status": None, "login_gate": None,
-          "outlinks": [], "comments": [], "swf_path": None, "page_url": None}
+          "outlinks": [], "comments": [], "image_paths": [],
+          "swf_path": None, "page_url": None, "pages_fetched": 0}
 
-    url = "%s/tank/%s/" % (BASE, user_id)
-    rec["page_url"] = url
-    status, body, hdrs = http_request(url)
+    base_url = "%s/tank/%s/" % (BASE, user_id)
+    rec["page_url"] = base_url
+    status, body, hdrs = http_request(base_url)
     text = body.decode("utf-8", "replace")
-    _record(warc, "response", url, body, hdrs, "text/html")
+    _record(warc, "response", base_url, body, hdrs, "text/html")
     final_url = hdrs.get("__final_url__")
     gate = detect_login_gate(text, final_url, status)
     if gate:
         rec["login_gate"] = gate
         rec["status"] = "archived"
         return rec
-    if status != 200 or is_not_found(text):
+    if status != 200 or AQUARIUM_PAGE_MARKER not in text:
         rec["status"] = "not_found"
         return rec
 
-    rec["comments"] = extract_tank_comments(text)
-    rec["outlinks"] = extract_outlinks([c["text"] for c in rec["comments"]])
-    write_outlinks_sidecar(url, rec["outlinks"], out_dir,
+    all_comment_texts = []
+    page_htmls = []
+    page = 1
+    hit_page_cap = False
+    while True:
+        if rec["pages_fetched"] >= max_pages:
+            hit_page_cap = True
+            break
+        if page > 1:
+            url = "%s/tank/%s/%d" % (BASE, user_id, page)
+            status, body, hdrs = http_request(url)
+            text = body.decode("utf-8", "replace")
+            _record(warc, "response", url, body, hdrs, "text/html")
+            if status != 200:
+                break
+        comments_here = extract_tank_comments(text)
+        if not comments_here:
+            break
+        if page_htmls and text == page_htmls[-1]:
+            break
+        rec["pages_fetched"] += 1
+        page_htmls.append(text)
+        rec["comments"].extend(comments_here)
+        all_comment_texts.extend(c["text"] for c in comments_here)
+        for img_url in extract_image_urls(text):
+            name = "tank_%s_img%d" % (user_id, len(rec["image_paths"]))
+            path = fetch_image(img_url, out_dir, name, warc, log,
+                               seen_images)
+            if path:
+                rec["image_paths"].append(path)
+            if delay:
+                time.sleep(delay)
+        page += 1
+        if delay:
+            time.sleep(delay)
+
+    rec["outlinks"] = extract_outlinks(all_comment_texts)
+    write_outlinks_sidecar(base_url, rec["outlinks"], out_dir,
                           "tank_%s" % user_id, warc)
     rec["swf_path"] = fetch_image(FISHTANK_SWF_URL, out_dir, "FishTank", warc,
                                   log, seen_images)
+    rec["status"] = "archived_partial" if hit_page_cap else "archived"
+    log("tank %s: %d comment page(s)%s, %d comment(s), %d image(s), swf=%s%s" % (
+        user_id, rec["pages_fetched"],
+        " (hit the %d-page cap)" % max_pages if hit_page_cap else "",
+        len(rec["comments"]), len(rec["image_paths"]), bool(rec["swf_path"]),
+        " [LOGIN GATE: %s]" % rec["login_gate"] if rec["login_gate"] else ""))
+    return rec
+
+
+# --------------------------------------------------------------------------
+# Journals: a second, previously-missed real feature, found the same way
+# the Aquarium was -- by checking the site more broadly rather than
+# stopping once threads/forums/profiles/aquarium looked complete. Gaia has
+# a full per-user blog/journal system, confirmed live and public (no login
+# needed, Googlebot UA works the same as everywhere else): a listing at
+# `/journal/?mode=archive&u=<profile id>` (same id space as profiles --
+# no new id space needed) enumerates a user's own `post_id`s, each
+# viewable at `/journal/?mode=view&post_id=<id>&u=<profile id>`. Real
+# entries carry real embedded images -- confirmed live, e.g. a 2009 entry
+# embedding `http://tinyurl.com/yuxukm` as a CSS background image (the
+# same "old shortened/third-party-hosted URL, may or may not still
+# resolve" situation as the Photobucket signature images above; the same
+# extract_image_urls/fetch_image/Wayback-fallback path handles it, no
+# special-casing needed).
+# --------------------------------------------------------------------------
+JOURNAL_ENTRY_ID_RE = re.compile(r"[?&]post_id=(\d+)")
+_JOURNAL_BODY_RE = re.compile(
+    r'<div class="post-body postcontent">(.*?)</div>', re.DOTALL)
+
+
+def extract_journal_entry_text(html_text):
+    """A journal entry's own body text, isolated the same way
+    extract_message_texts isolates a thread post's -- the first `</div>`
+    after the opening tag reliably closes it, confirmed live across real
+    entries (including ones whose body is itself a large block of literal,
+    tag-free CSS text with no nested divs of its own to confuse a
+    non-greedy match). `[img]...[/img]` BBCode is stripped first for the
+    same reason extract_message_texts strips it: see that function's
+    docstring."""
+    m = _JOURNAL_BODY_RE.search(html_text)
+    return _TAG_RE.sub(" ", _BBCODE_IMG_RE.sub(" ", m.group(1))) if m else ""
+
+
+def archive_journal(profile_id, out_dir, warc=None, delay=0.0, log=print,
+                    seen_images=None):
+    """Archive one user's journal: every entry found via their own real
+    archive listing (not a guess at a separate id space -- there isn't
+    one), each entry's text and embedded images."""
+    if seen_images is None:
+        seen_images = {}
+    profile_id = str(profile_id).strip("/")
+    rec = {"id": profile_id, "status": None, "login_gate": None,
+          "outlinks": [], "image_paths": [], "entries": [], "page_url": None}
+
+    archive_url = "%s/journal/?mode=archive&u=%s" % (BASE, profile_id)
+    rec["page_url"] = archive_url
+    status, body, hdrs = http_request(archive_url)
+    text = body.decode("utf-8", "replace")
+    _record(warc, "response", archive_url, body, hdrs, "text/html")
+    final_url = hdrs.get("__final_url__")
+    gate = detect_login_gate(text, final_url, status)
+    if gate:
+        rec["login_gate"] = gate
+        rec["status"] = "archived"
+        return rec
+    # A real archive listing's own page title is "Archive Listing";
+    # confirmed live that an id with no journal (or no such profile at
+    # all) instead shows the generic "Welcome to Gaia Journals" landing
+    # page -- itself HTTP 200, so this, not status/is_not_found, is the
+    # real existence signal here.
+    if status != 200 or "Archive Listing" not in text:
+        rec["status"] = "not_found"
+        return rec
+
+    post_ids = list(dict.fromkeys(JOURNAL_ENTRY_ID_RE.findall(text)))
+    all_texts = []
+    for post_id in post_ids:
+        entry_url = "%s/journal/?mode=view&post_id=%s&u=%s" % (
+            BASE, post_id, profile_id)
+        s, b, h = http_request(entry_url)
+        t = b.decode("utf-8", "replace")
+        _record(warc, "response", entry_url, b, h, "text/html")
+        entry_text = extract_journal_entry_text(t)
+        if entry_text.strip():
+            all_texts.append(entry_text)
+            rec["entries"].append(post_id)
+        for img_url in extract_image_urls(t):
+            name = "journal_%s_%s_img%d" % (
+                profile_id, post_id, len(rec["image_paths"]))
+            path = fetch_image(img_url, out_dir, name, warc, log,
+                               seen_images)
+            if path:
+                rec["image_paths"].append(path)
+            if delay:
+                time.sleep(delay)
+        if delay:
+            time.sleep(delay)
+
+    rec["outlinks"] = extract_outlinks(all_texts)
+    write_outlinks_sidecar(archive_url, rec["outlinks"], out_dir,
+                          "journal_%s" % profile_id, warc)
     rec["status"] = "archived"
-    log("tank %s: %d comment(s), swf=%s%s" % (
-        user_id, len(rec["comments"]), bool(rec["swf_path"]),
+    log("journal %s: %d entries, %d image(s)%s" % (
+        profile_id, len(rec["entries"]), len(rec["image_paths"]),
+        " [LOGIN GATE: %s]" % rec["login_gate"] if rec["login_gate"] else ""))
+    return rec
+
+
+# --------------------------------------------------------------------------
+# Guilds: a third previously-missed real feature -- player-run communities,
+# each with a public home page, member list, and their own forums. Found
+# the same way the Aquarium and Journals were, by checking the site more
+# broadly. Confirmed live, public, no login needed:
+#   /guilds/id.<gid>/                   guild home (description, banner)
+#   /guilds/memberlist/id.<gid>         member list
+#   /guilds/viewforum.php?f=<gid>       the guild's own ROOT forum -- uses
+#                                       the guild's own id as f=, and is
+#                                       where a guild's real child
+#                                       sub-forum ids are actually listed
+#   /guilds/viewforum.php?f=<fid>       a (sub-)forum's topic listing,
+#                                       paginated via &start=N, 40/page
+#   /guilds/viewtopic.php?t=<tid>       a topic's posts, paginated via
+#                                       &page=N (1-based), confirmed to use
+#                                       the SAME postcontent/post-rendering
+#                                       templates as regular threads and
+#                                       journals (extract_image_urls etc.
+#                                       all apply unchanged)
+# Both guild forum ids (f=) and topic ids (t=) are their own flat,
+# independently-resolvable id spaces -- confirmed live that a topic id
+# resolves correctly with no guild/forum context in the URL at all, the
+# same as a bare thread id does on the main site. This is real,
+# substantial content this project was missing entirely until checked.
+#
+# This legacy phpBB-derived subsystem uses its own, much less sanitized
+# not-found pages than the modern /forum/ system -- three different real
+# titles depending on what's wrong (`Oops!` for a bad guild id,
+# `Database Error` for a bad topic id, `CRITICAL ERROR` for a bad forum
+# id, the last of these an actual unhandled PHP TypeError, HTTP 500, not a
+# clean 404) -- so existence is checked by page <title>, not the regular
+# is_not_found() used elsewhere.
+# --------------------------------------------------------------------------
+_TITLE_RE = re.compile(r"<title>([^<]*)</title>", re.IGNORECASE)
+GUILD_NOT_FOUND_TITLES = ("Oops!", "Database Error", "CRITICAL ERROR",
+                          "Session Error")
+GUILD_FORUM_LINK_RE = re.compile(r"viewforum\.php\?f=(\d+)")
+# The guild home page's own "View Forum" tab -- NOT always the guild's own
+# id (confirmed live: a small guild's root forum id happened to equal its
+# guild id, but a large, real guild -- "Soquili Services", id 44561 --
+# has root forum id 197999, a totally different number). This tab link is
+# the only reliable way to find a guild's real root forum id.
+GUILD_ROOT_FORUM_TAB_RE = re.compile(
+    r'id="guilds_forum"[^>]*><a href="/guilds/viewforum\.php\?f=(\d+)"')
+GUILD_TOPIC_LINK_RE = re.compile(r"viewtopic\.php\?t=(\d+)")
+GUILD_NAME_RE = re.compile(r'<h3 class="guild_name">([^<]*)</h3>')
+GUILD_POST_MARKER_RE = re.compile(r'<a name="(\d+)"></a>')
+GUILD_FORUM_PAGE_SIZE = 40
+# Anchored on the real sibling div that follows a post's content (confirmed
+# live) rather than a bare non-greedy `</div>`: guild topic posts routinely
+# contain their own nested `postcontent-align-center` divs (a `[align=
+# center]` BBCode rendering), which a bare `(.*?)</div>` would stop at
+# early, truncating most of the post -- the same class of bug
+# extract_message_texts' own `_MESSAGE_CONTENT_RE` already had to guard
+# against for regular forum posts, just a different real sibling marker
+# for this different post template.
+_GUILD_POST_CONTENT_RE = re.compile(
+    r'<div class="content postcontent">(.*?)</div>\s*<div class="bottom-left">',
+    re.DOTALL)
+
+
+def extract_guild_post_texts(html_text):
+    """A guild topic page's real per-post message bodies, isolated the
+    same way extract_message_texts isolates a regular thread post's --
+    guild topics/journals use a different post-rendering template
+    (`content postcontent` rather than `messagecontent clearfix`), so this
+    is a separate function, not a reuse of that one. `[img]...[/img]`
+    BBCode is stripped first for the same reason extract_message_texts
+    strips it: see that function's docstring."""
+    return [_TAG_RE.sub(" ", _BBCODE_IMG_RE.sub(" ", m))
+           for m in _GUILD_POST_CONTENT_RE.findall(html_text)]
+
+
+def is_guild_not_found(text):
+    m = _TITLE_RE.search(text)
+    return bool(m) and any(t in m.group(1) for t in GUILD_NOT_FOUND_TITLES)
+
+
+def archive_guild(gid, out_dir, warc=None, delay=0.0, log=print,
+                  seen_images=None):
+    """Archive one guild's home page and member list, and discover its
+    real child sub-forum ids via its own root forum page (see module note
+    -- the home/member-list pages alone don't list them)."""
+    if seen_images is None:
+        seen_images = {}
+    gid = str(gid).strip("/")
+    rec = {"id": gid, "status": None, "login_gate": None, "outlinks": [],
+          "image_paths": [], "forum_ids": [], "name": None, "page_url": None}
+
+    home_url = "%s/guilds/id.%s/" % (BASE, gid)
+    rec["page_url"] = home_url
+    status, body, hdrs = http_request(home_url)
+    text = body.decode("utf-8", "replace")
+    _record(warc, "response", home_url, body, hdrs, "text/html")
+    final_url = hdrs.get("__final_url__")
+    gate = detect_login_gate(text, final_url, status)
+    if gate:
+        rec["login_gate"] = gate
+        rec["status"] = "archived"
+        return rec
+    if status != 200 or is_guild_not_found(text):
+        rec["status"] = "not_found"
+        return rec
+
+    m = GUILD_NAME_RE.search(text)
+    rec["name"] = m.group(1).strip() if m else None
+    for img_url in extract_image_urls(text):
+        name = "guild_%s_img%d" % (gid, len(rec["image_paths"]))
+        path = fetch_image(img_url, out_dir, name, warc, log, seen_images)
+        if path:
+            rec["image_paths"].append(path)
+        if delay:
+            time.sleep(delay)
+
+    members_url = "%s/guilds/memberlist/id.%s" % (BASE, gid)
+    s, b, h = http_request(members_url)
+    _record(warc, "response", members_url, b, h, "text/html")
+    if delay:
+        time.sleep(delay)
+
+    root_tab = GUILD_ROOT_FORUM_TAB_RE.search(text)
+    root_fid = root_tab.group(1) if root_tab else None
+    if root_fid:
+        root_forum_url = "%s/guilds/viewforum.php?f=%s" % (BASE, root_fid)
+        s2, b2, h2 = http_request(root_forum_url)
+        t2 = b2.decode("utf-8", "replace")
+        _record(warc, "response", root_forum_url, b2, h2, "text/html")
+        if s2 == 200 and not is_guild_not_found(t2):
+            rec["forum_ids"] = list(dict.fromkeys(
+                [root_fid] + GUILD_FORUM_LINK_RE.findall(t2)))
+
+    rec["status"] = "archived"
+    log("guild %s (%s): %d sub-forum(s) discovered%s" % (
+        gid, rec["name"], len(rec["forum_ids"]),
+        " [LOGIN GATE: %s]" % rec["login_gate"] if rec["login_gate"] else ""))
+    return rec
+
+
+def archive_guild_forum(fid, out_dir, warc=None, delay=0.0, log=print,
+                        seen_images=None, max_pages=MAX_PAGES_PER_ITEM):
+    """Archive one guild (sub-)forum's complete topic listing, paginated
+    via &start=N (40/page, confirmed live -- same page size as the main
+    site's own forums, just a different query-param pagination style)."""
+    fid = str(fid).strip("/")
+    rec = {"id": fid, "status": None, "login_gate": None, "outlinks": [],
+          "topic_ids": [], "pages_fetched": 0, "page_url": None}
+
+    offset = 0
+    page_htmls = []
+    hit_page_cap = False
+    while True:
+        if rec["pages_fetched"] >= max_pages:
+            hit_page_cap = True
+            break
+        url = "%s/guilds/viewforum.php?f=%s&start=%d" % (BASE, fid, offset)
+        if offset == 0:
+            rec["page_url"] = url
+        status, body, hdrs = http_request(url)
+        text = body.decode("utf-8", "replace")
+        _record(warc, "response", url, body, hdrs, "text/html")
+        final_url = hdrs.get("__final_url__")
+        gate = detect_login_gate(text, final_url, status)
+        if gate and rec["login_gate"] is None:
+            rec["login_gate"] = gate
+        if offset == 0 and gate:
+            rec["status"] = "archived"
+            return rec
+        if offset == 0 and (status != 200 or is_guild_not_found(text)):
+            rec["status"] = "not_found"
+            return rec
+        if status != 200:
+            break
+        topic_ids_here = GUILD_TOPIC_LINK_RE.findall(text)
+        if not topic_ids_here:
+            break
+        if page_htmls and text == page_htmls[-1]:
+            break
+        rec["pages_fetched"] += 1
+        page_htmls.append(text)
+        for tid in topic_ids_here:
+            if tid not in rec["topic_ids"]:
+                rec["topic_ids"].append(tid)
+        offset += GUILD_FORUM_PAGE_SIZE
+        if delay:
+            time.sleep(delay)
+
+    rec["status"] = "archived_partial" if hit_page_cap else "archived"
+    log("guild_forum %s: %d page(s)%s, %d topic(s) discovered%s" % (
+        fid, rec["pages_fetched"],
+        " (hit the %d-page cap)" % max_pages if hit_page_cap else "",
+        len(rec["topic_ids"]),
+        " [LOGIN GATE: %s]" % rec["login_gate"] if rec["login_gate"] else ""))
+    return rec
+
+
+def archive_guild_topic(tid, out_dir, warc=None, delay=0.0, log=print,
+                        seen_images=None, max_pages=MAX_PAGES_PER_ITEM):
+    """Archive one guild topic's complete post history, paginated via
+    &page=N (1-based, confirmed live). Posts use the same rendering
+    templates as regular threads/journals, so the same image/outlink
+    extraction applies unchanged."""
+    tid = str(tid).strip("/")
+    if seen_images is None:
+        seen_images = {}
+    rec = {"id": tid, "status": None, "pages_fetched": 0, "login_gate": None,
+          "outlinks": [], "image_paths": [], "page_url": None}
+
+    page = 1
+    all_texts = []
+    page_htmls = []
+    hit_page_cap = False
+    while True:
+        if rec["pages_fetched"] >= max_pages:
+            hit_page_cap = True
+            break
+        url = "%s/guilds/viewtopic.php?t=%s&page=%d" % (BASE, tid, page)
+        if page == 1:
+            rec["page_url"] = url
+        status, body, hdrs = http_request(url)
+        text = body.decode("utf-8", "replace")
+        _record(warc, "response", url, body, hdrs, "text/html")
+        final_url = hdrs.get("__final_url__")
+        gate = detect_login_gate(text, final_url, status)
+        if gate and rec["login_gate"] is None:
+            rec["login_gate"] = gate
+        if page == 1 and gate:
+            rec["status"] = "archived"
+            return rec
+        if page == 1 and (status != 200 or is_guild_not_found(text)):
+            rec["status"] = "not_found"
+            return rec
+        if status != 200:
+            break
+        post_markers = len(set(GUILD_POST_MARKER_RE.findall(text)))
+        if post_markers == 0:
+            break
+        if page_htmls and text == page_htmls[-1]:
+            break
+        rec["pages_fetched"] += 1
+        page_htmls.append(text)
+        all_texts.extend(extract_guild_post_texts(text))
+
+        for img_url in extract_image_urls(text):
+            name = "guild_topic_%s_img%d" % (tid, len(rec["image_paths"]))
+            path = fetch_image(img_url, out_dir, name, warc, log,
+                               seen_images)
+            if path:
+                rec["image_paths"].append(path)
+            if delay:
+                time.sleep(delay)
+        page += 1
+        if delay:
+            time.sleep(delay)
+
+    rec["outlinks"] = extract_outlinks(all_texts)
+    write_outlinks_sidecar(rec["page_url"], rec["outlinks"], out_dir,
+                          "guild_topic_%s" % tid, warc)
+    rec["status"] = "archived_partial" if hit_page_cap else "archived"
+    log("guild_topic %s: %d page(s)%s, %d image(s)%s" % (
+        tid, rec["pages_fetched"],
+        " (hit the %d-page cap)" % max_pages if hit_page_cap else "",
+        len(rec["image_paths"]),
         " [LOGIN GATE: %s]" % rec["login_gate"] if rec["login_gate"] else ""))
     return rec

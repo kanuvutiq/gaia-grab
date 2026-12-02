@@ -8,11 +8,15 @@ seeder: `gaia-items`.
 
 Every thread's complete post history (every page, regardless of length),
 every forum's complete topic listing, every user's profile page (plus
-their real "View All Comments"/"View All Friends" sub-pages), and every
-user's public Aquarium/"fish tank" page (plus its real comments and the
-shared Flash movie that renders it -- see "Flash content" below) --
-archived via a Googlebot User-Agent, which bypasses the site's guest
-CAPTCHA wall entirely. See "The guest wall" below.
+their real "View All Comments"/"View All Friends" sub-pages), every user's
+public Aquarium/"fish tank" page (plus its real, paginated comments and
+the shared Flash movie that renders it -- see "Flash content" below),
+every user's blog/journal (every entry, plus its embedded images -- see
+"Journals"), and every guild's home page, member list, and own forums
+(guilds are a separate subsystem with their own forums entirely -- see
+"Guilds") -- all archived via a Googlebot User-Agent, which bypasses the
+site's guest CAPTCHA wall entirely. See "The guest wall" below, and "What
+isn't included, and why" for a full account of the rest of the site.
 
 ## The guest wall, and why this uses a Googlebot UA
 
@@ -142,12 +146,132 @@ Profile comments and friends lists are not shown in full on a user's main
 profile page, but are real, plain-GET-able sub-pages (`?mode=comments`,
 `?mode=friends` appended to the profile URL -- confirmed live via the
 profile's own "View All Comments"/"View All Friends" links) that need no
-JavaScript execution to fetch.
+JavaScript execution to fetch. **Their own embedded images are fetched
+too** -- confirmed live, a comments sub-page routinely embeds a dozen+
+commenter avatar thumbnails; an earlier version of this project saved the
+sub-page's raw HTML (so the image *URLs* were never lost) but never
+actually fetched the image *bytes* themselves, unlike every other page
+type this project archives. Fixed, for both the profile comments/friends
+sub-pages and the Aquarium's own comment pages (see below).
 
-## Discovery: three independent flat id spaces
+## Journals: a real feature this project was missing entirely
 
-Thread ids, forum ids, and profile ids are each their own flat sequential
-integer space, confirmed live:
+Found the same way the Aquarium was: by checking the site more broadly
+once threads/forums/profiles/aquarium looked complete, rather than
+stopping there. Gaia has a full per-user blog/journal system, confirmed
+live and completely public (same Googlebot UA, no login needed):
+
+```
+/journal/?mode=archive&u=<profile id>              a user's own real entry listing
+/journal/?mode=view&post_id=<id>&u=<profile id>     one entry
+```
+
+No new id space -- `<profile id>` is the exact same numeric id as
+`/profiles/<name>/<id>/`. Real entries carry real embedded images --
+confirmed live, e.g. a 2009 entry using `http://tinyurl.com/yuxukm` as a
+CSS background image (the same "old shortened/third-party-hosted URL that
+may or may not still resolve" situation as the Photobucket case above;
+the same image-fetch/Wayback-fallback path handles it unchanged). A live
+test against one real, 20-year-old account found **13 real entries with
+97 real embedded images** from this single feature alone.
+
+## Guilds: a second real subsystem this project was missing entirely
+
+Also found by checking the site more broadly. Guilds are player-run
+communities, each with a public home page, member list, and -- the part
+that makes them substantial, not just a footnote -- **their own separate
+forums**, a wholly different (older, phpBB-derived) subsystem from the
+main site's own `/forum/` one, confirmed live:
+
+```
+/guilds/id.<gid>/                guild home page (description, banner)
+/guilds/memberlist/id.<gid>      member list
+/guilds/viewforum.php?f=<fid>    a guild (sub-)forum's topic listing, paginated via &start=N (40/page)
+/guilds/viewtopic.php?t=<tid>    a guild topic's posts, paginated via &page=N (1-based)
+```
+
+Both `f=` (forum) and `t=` (topic) ids are their own independent flat
+spaces -- confirmed live that a topic id resolves correctly with zero
+guild/forum context in the URL, the same as a bare thread id does on the
+main site. A guild's real root forum id is **not** always the same number
+as the guild's own id (confirmed live: a real, 1,862-member guild's root
+forum id is 197999, nothing like its own guild id 44561) -- it has to be
+read off the guild home page's own "View Forum" tab link, which
+`gaiacore.archive_guild()` does rather than guessing. This legacy
+subsystem also has its own, much less sanitized not-found pages than the
+modern `/forum/` system -- three different real titles depending on
+what's wrong (`Oops!` for a bad guild id, `Database Error` for a bad
+topic id, `CRITICAL ERROR` -- an actual unhandled PHP error, HTTP 500 --
+for a bad forum id) -- so existence is checked by page `<title>`, not the
+usual not-found text.
+
+## Two real "always returns HTTP 200" bugs this project's own testing found and fixed
+
+Both would have silently mis-marked real content, for the entire run of
+this project, until caught while investigating the gaps above:
+
+1. **A nonexistent profile id returns a plain HTTP 200** -- not the clean
+   404-style "no page here" text this project already checked for, but a
+   generic `General Error` page. Confirmed live. Without a dedicated
+   check for this exact title, `archive_profile` would have wrongly
+   marked *every single nonexistent profile id in the entire id space* as
+   `"archived"` instead of `"not_found"`. Fixed.
+2. **The Aquarium has the identical bug, independently** -- `/tank/<id>/`
+   also returns a plain HTTP 200 for any id at all; an invalid one is
+   served the generic site homepage under the same URL. Fixed by checking
+   for the real tank page's own markers instead. One honest wrinkle found
+   while fixing it: `/tank/<id>/` renders a real tank template for
+   plausible-looking ids well beyond ones with a currently-registered
+   profile (a sampled id with no real profile still showed a real,
+   markers-and-all tank page at the identical numeric id) -- so this
+   check correctly separates "a real page worth archiving" from "a
+   wasted fetch", but doesn't by itself mean the id has a named,
+   currently-registered owner. See `gaia-items`' README for what this
+   does to the Aquarium's own corpus-size estimate.
+   **Also fixed in the same pass**: Aquarium comments themselves
+   paginate (`/tank/<id>/2`, `/tank/<id>/3`, ...) -- confirmed live, a
+   second comment page is real and distinct, not a repeat the way an
+   over-the-end forum/thread page is. An earlier version of this project
+   only ever fetched page 1.
+
+## What isn't included, and why
+
+Checked specifically in response to "is anything else like the Aquarium
+being missed" -- the rest of the site, beyond forums/threads/profiles/
+aquarium/journals/guilds, breaks down into three honest categories:
+
+* **Confirmed login-gated even to Googlebot, no workaround found**: the
+  entire Marketplace/item-database subsystem (`/marketplace/`,
+  `/marketplace/itemdetail/<id>` -- this is Gaia's 20-year virtual-item
+  art catalogue, genuinely the single most requested kind of Gaia
+  nostalgia content, and it is a real, hard, total gate, not a partial
+  one like the ~5.6% of gated threads), the Store, zOMG (the site's
+  MMO), Quests, Pets, per-account management pages (Avatar, Avatar
+  Builder, House, Car, Personas -- all confirmed Flash-era legacy
+  features, reachable only from `/legacy/` "Gaia Classics", all
+  confirmed login-gated), and every minigame checked (Jigsaw, Blackjack,
+  Pinball, SmashBlox, Stack Attack, Word Blitz, Word Bump, Fishing,
+  Dumpster Dive, Rally, Virtual Hollywood).
+* **Confirmed dead (real 404, or an explicit "no longer here" page), not
+  just unlinked**: `/store`, `/news-and-events`, `/towns/`, `/zomg` (the
+  bare path), `/cinema` (a genuine tombstone page, "Alas, Poor
+  Cinemas") -- all robots.txt still names several of these, but the
+  features themselves are gone.
+* **Public but not real archival content**: `/world/` and `/legacy/` are
+  themselves just navigation hub pages (a site-wide menu), not content in
+  their own right; `/manga`/`/newsroom/` is an *official, licensed*
+  promotional manga archive (Gaia's own IP tie-ins, e.g. "Monster
+  Galaxy"), not community-generated content, and out of this project's
+  stated scope the same way it would be for any other site's own
+  marketing pages.
+
+This is a stated, checked account, not a silent gap -- see `SUBMISSION.md`
+§2c for the live tests behind each of these claims.
+
+## Discovery: seven independent flat id spaces (plus two reused ones)
+
+Thread ids, forum ids, profile ids, and guild/guild-forum/guild-topic ids
+are each their own flat sequential integer space, confirmed live:
 
 ```
 /forum/t.<id>/              any dummy slug still 301-redirects to the
@@ -155,10 +279,16 @@ integer space, confirmed live:
 /forum/<anything>/f.<id>/   serves the real forum directly, HTTP 200, no
                             redirect even needed
 /profiles/<anything>/<id>/  301-redirects to the real canonical profile URL
+/guilds/id.<id>/            serves the real guild home page directly
+/guilds/viewforum.php?f=<id>   serves the real guild (sub-)forum directly
+/guilds/viewtopic.php?t=<id>   serves the real guild topic directly
 ```
 
-`gaia-items` sweeps all three independently -- see that repo's README for
-the real, measured scale this implies.
+Aquarium and journal ids are NOT a fourth/eighth independent space -- both
+reuse the exact same numeric id as `/profiles/<name>/<id>/`.
+
+`gaia-items` sweeps all of these independently -- see that repo's README
+for the real, measured scale each one implies.
 
 ### Pagination
 
@@ -175,6 +305,22 @@ megathread found live during testing was still going strong past post
 900 (60+ pages) with no end in sight. `MAX_PAGES_PER_ITEM` (2000 pages /
 30,000 posts) is a stated, visible safety cap: a thread/forum that hits
 it is marked `archived_partial`, not indistinguishable plain "archived."
+
+## Corpus size: real, measured estimates for every item type
+
+Every number below is a live, 40-id uniform-random density sample (see
+`gaia-items`' README for the full methodology and caveats on each row):
+
+| item type | estimated total |
+|---|---:|
+| threads | ≈ 54,000,000 |
+| aquariums | ≈ 35,000,000 (see the caveat on this one above) |
+| guild topics | ≈ 16,900,000 |
+| profiles | ≈ 22,750,000 |
+| journals | ≈ 2,620,000 (users who ever used the feature; most have several entries each) |
+| guild forums | ≈ 805,000 |
+| guilds | ≈ 242,000 |
+| forums | ≈ 400 |
 
 ## Before you run this: concurrency and IP visibility
 

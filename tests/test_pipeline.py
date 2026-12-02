@@ -122,14 +122,20 @@ import warcutil                                             # noqa: E402
 
 def test_resolve():
     r = P.ResolveItem()
-    item = _Item(item_name="thread:a/b/t.1\0forum:c/f.2\0profile:d/3\0aquarium:4")
+    item = _Item(item_name="thread:a/b/t.1\0forum:c/f.2\0profile:d/3\0"
+                          "aquarium:4\0journal:5\0guild:6\0guild_forum:7\0"
+                          "guild_topic:8")
     r.process(item)
-    assert item["item_count"] == 4
+    assert item["item_count"] == 8
     assert item["subitems"] == [
         {"name": "thread:a/b/t.1", "type": "thread", "id": "a/b/t.1"},
         {"name": "forum:c/f.2", "type": "forum", "id": "c/f.2"},
         {"name": "profile:d/3", "type": "profile", "id": "d/3"},
         {"name": "aquarium:4", "type": "aquarium", "id": "4"},
+        {"name": "journal:5", "type": "journal", "id": "5"},
+        {"name": "guild:6", "type": "guild", "id": "6"},
+        {"name": "guild_forum:7", "type": "guild_forum", "id": "7"},
+        {"name": "guild_topic:8", "type": "guild_topic", "id": "8"},
     ]
     bad = _Item(item_name="bogus:thing")
     try:
@@ -137,8 +143,8 @@ def test_resolve():
         raise AssertionError("unknown item type was accepted")
     except Exception as exc:
         assert "Unknown item type" in str(exc)
-    print("test_pipeline: ResolveItem parses thread:/forum:/profile:<path> "
-          "items (mixed in one batch), rejects junk")
+    print("test_pipeline: ResolveItem parses all eight item types (mixed "
+          "in one batch), rejects junk")
 
 
 def test_prepare_dirs():

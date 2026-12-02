@@ -54,12 +54,16 @@ siblings:
 * **`gaia-grab`** (this repo) -- the warrior pipeline. `gaiacore.py`
   archives one thread's complete post history, one forum's complete topic
   listing, one user's profile (plus their real comments/friends
-  sub-pages), or one user's public Aquarium/"fish tank" page (plus its
-  real comments and the shared Flash movie that renders it -- see §3a),
-  all via a Googlebot User-Agent that bypasses the site's guest CAPTCHA
-  wall; `pipeline.py` wires that into a seesaw pipeline.
-* **`gaia-items`** -- the seeder. Sweeps three independent flat id spaces
-  (thread, forum, profile ids), confirmed live.
+  sub-pages), one user's public Aquarium/"fish tank" page (plus its real
+  paginated comments and the shared Flash movie that renders it -- see
+  §2a), one user's blog/journal (plus its embedded images -- see §2d), or
+  one guild's home page/member list/own forums (a wholly separate forum
+  subsystem -- see §2d), all via a Googlebot User-Agent that bypasses the
+  site's guest CAPTCHA wall; `pipeline.py` wires that into a seesaw
+  pipeline.
+* **`gaia-items`** -- the seeder. Sweeps seven independent flat id spaces
+  (thread, forum, profile, guild, guild-forum, guild-topic ids; aquarium
+  and journal ids reuse the profile space), confirmed live.
 
 ## 2. The login-gate question: a real, confirmed answer
 
@@ -129,30 +133,96 @@ version." Both checked live and real:
   176KB original from a dead-today Photobucket URL pulled from this
   project's own test data -- not restricted to Photobucket by hostname.
 
-## 3. Corpus size: a real estimate, not a guess
+## 2c. The rest of the site: what isn't included, and why
 
-Methodology: 40 uniform-random thread ids sampled from `[1, 120000000]`
-(a conservative frontier -- a real, active thread at id 115,223,915 was
-confirmed live in testing), existence-checked via the live site.
+Checked specifically in response to "is anything else like the Aquarium
+being missed, including non-forum parts" -- every section found via the
+site's own `/world/` navigation hub and `/legacy/` "Gaia Classics" page
+(the site's own full feature index), live-tested with the Googlebot UA:
 
-| | measured |
-|---|---:|
-| ids sampled | 40 |
-| existing (fetchable, including the 1 login-gated one) | 18 |
-| density | 45% |
-| **estimated total threads** | **≈ 54 million** |
+* **Confirmed login-gated even to Googlebot, no workaround found**:
+  `/marketplace/` and `/marketplace/itemdetail/<id>` (the entire 20-year
+  virtual-item art catalogue -- a real, total gate, unlike the partial
+  ~5.6% of gated threads in §2), `/store`'s successor paths, `/quest`,
+  `/pets/`, and every per-account Flash-era management page reachable
+  from `/legacy/` (Avatar, Avatar Builder, House, Car, Personas) and
+  every minigame checked (Jigsaw, Blackjack, Pinball, SmashBlox, Stack
+  Attack, Word Blitz, Word Bump, Fishing, Dumpster Dive, Rally, Virtual
+  Hollywood, zOMG).
+* **Confirmed dead** (real HTTP 404, or an explicit tombstone page), not
+  just unlinked: `/store`, `/news-and-events`, `/towns/`, bare `/zomg`,
+  and `/cinema` (title: "Alas, Poor Cinemas" -- a genuine retirement
+  notice). robots.txt still names several of these; the features
+  themselves are gone.
+* **Public but not archival content in its own right**: `/world/` and
+  `/legacy/` are themselves just site-wide navigation menus;
+  `/newsroom/`'s manga archive is Gaia's own official, licensed IP
+  tie-in promotional content (e.g. "Monster Galaxy"), not
+  community-generated, and out of scope the same way any site's own
+  marketing pages would be.
 
-Forum ids separately confirmed dense and real up to at least f.1575
-(a live "Halloween 2026" event forum); profile ids confirmed real up to
-at least 30,746,229. Both are independently sweepable (see `gaia-items`).
-This is explicitly an order-of-magnitude estimate from a modest sample,
-stated plainly rather than minimized.
+## 2d. Two more real features found, and two real "always-200" bugs found while adding them
+
+Found by the same "check the site more broadly" approach that found the
+Aquarium: **Journals** (`/journal/?mode=archive&u=<profile id>` lists a
+user's real blog entries, no new id space -- reuses the profile id
+exactly; a live test of one real account found 13 real entries with 97
+embedded images) and **Guilds** (`/guilds/id.<gid>/` -- player-run
+communities with their own, wholly separate phpBB-derived forum
+subsystem, three of their own independent id spaces: guild, guild-forum,
+guild-topic; a guild's real root forum id is confirmed live to NOT always
+equal its own guild id, so it's read off the home page's own tab link
+rather than guessed). Both are now archived (`journal:<id>`,
+`guild:<id>`, `guild_forum:<id>`, `guild_topic:<id>`).
+
+Investigating these also surfaced two real, independent bugs, both of the
+same shape as each other and both silent (no error, no crash -- just a
+wrong classification) until specifically tested for:
+
+1. `/profiles/<id>/` for a nonexistent id returns plain HTTP 200 with a
+   generic `General Error` title, not the clean 404-style text this
+   project already checked for. Every nonexistent profile id in the
+   entire space would have been wrongly archived as if real. Fixed.
+2. `/tank/<id>/` has the identical bug independently -- an invalid id is
+   served the generic site homepage under the same URL, HTTP 200. Fixed
+   by checking for the real tank page's own markers. Also fixed in the
+   same pass: Aquarium comments themselves paginate
+   (confirmed live, a real second comment page, not a repeat); an earlier
+   version only ever fetched page 1.
+
+## 3. Corpus size: a real estimate for every item type, not a guess
+
+Methodology: a live, 40-id uniform-random density sample for EACH item
+type (not just threads), existence-checked via the live site (see
+`gaia-items`' README for the full per-kind methodology, including the one
+honest caveat on the Aquarium's own number).
+
+| item type | ids sampled | density | **estimated total** |
+|---|---:|---:|---:|
+| thread | 40 | 45.0% | **≈ 54,000,000** |
+| aquarium | 40 | 100.0%\* | **≈ 35,000,000**\* |
+| guild_topic | 40 | 65.0% | **≈ 16,900,000** |
+| profile | 40 | 65.0% | **≈ 22,750,000** |
+| journal | 40 | 7.5% | **≈ 2,620,000** |
+| guild_forum | 40 | 57.5% | **≈ 805,000** |
+| guild | 40 | 52.5% | **≈ 242,000** |
+| forum | 40 | 25.0% | **≈ 400** |
+
+\* see §2d: aquarium's density measures "renders a real tank template",
+which is confirmed live to not always imply a currently-registered
+profile at that same id -- still a correct, meaningful distinction for
+this content type (real page worth archiving vs. a wasted fetch), just
+not identical to "has a named owner".
+
+This is explicitly an order-of-magnitude estimate from modest samples,
+stated plainly rather than minimized -- cheap to tighten with a larger
+sample per kind.
 
 ## 4. Test status
 
 ```
-$ python3 tests/test_core.py      # 17 assertions, all pass
-$ python3 tests/test_pipeline.py  # 8 assertions, all pass
+$ python3 tests/test_core.py      # 26 test functions, all pass
+$ python3 tests/test_pipeline.py  # 9 test functions, all pass
 ```
 
 (`gaia-items` has its own `tests/test_items.py`, 4 assertions, all pass.)
@@ -214,15 +284,27 @@ Worth stating plainly, since they directly affected correctness:
   (Photobucket, confirmed live, §2b): previously these just failed and
   were lost. Fixed via a Wayback Machine fallback, confirmed live to
   recover real, full-resolution bytes.
+* **Two independent "always HTTP 200" not-found bugs** (§2d): a
+  nonexistent profile id, and a nonexistent Aquarium id, each returned a
+  plain 200 with generic fallback content instead of any kind of 404 --
+  silently mis-marking every nonexistent id in both entire spaces as
+  "archived". Both fixed.
+* **Aquarium comments only ever fetched page 1** (§2d): confirmed live
+  that they paginate for real. Fixed.
+* **Profile/Aquarium comment sub-pages' own embedded images were never
+  fetched**, only their HTML (so the image *URLs* were preserved but not
+  the actual image *bytes*) -- confirmed live on both. Fixed.
 
 ## 6. Still open
 
 * **No real tracker, channel, or project id.** `gaia-items`' output is a
   seed file an ArchiveTeam admin would need to load into a real tracker
   queue.
-* **Any Flash-only legacy content not sampled here** is a stated, open gap
-  (see README) -- none was found on any page type this project archives,
-  but that is not a claim that literally zero exists anywhere on the site.
+* **The Marketplace/item-database is a real, known, total gap** (§2c) --
+  genuinely the single most-requested kind of Gaia nostalgia content, and
+  it is confirmed login-gated even to Googlebot with no workaround found,
+  unlike the ~5.6% partial gate on threads. Stated plainly as unsolved,
+  not silently dropped from scope.
 * **Corpus-size estimate (§3) is from a 40-id sample.** Good for order-of-
   magnitude; cheap to tighten with a larger sample.
 * Recommended concurrency (2) and the IP-visibility note (README "Before

@@ -19,6 +19,20 @@ Item names (as handed out by the tracker):
                      Flash content (see gaiacore.py's module docstring for
                      why this exists as its own item type, found late in
                      this project's own testing)
+    journal:<id>     one user's blog/journal: every entry (found via their
+                     own real archive listing, same <id>/profile-id space
+                     as profile:/aquarium:), each entry's text and
+                     embedded images -- a second real feature found the
+                     same way the Aquarium was, by checking the site more
+                     broadly rather than stopping once it looked complete
+    guild:<id>       one guild's home page and member list, plus discovery
+                     of its own real child sub-forum ids (a third such
+                     feature -- player-run communities, each with their
+                     own forums, a completely separate subsystem from the
+                     main site's forums)
+    guild_forum:<id> one guild (sub-)forum's complete topic listing, every
+                     page, plus every topic id it discovers
+    guild_topic:<id> one guild topic's complete post history, every page
 
 An ordinary request to gaiaonline.com meets an AWS WAF CAPTCHA challenge;
 a Googlebot User-Agent bypasses it entirely and reaches the real page --
@@ -160,10 +174,12 @@ class ResolveItem(SimpleTask):
             raise Exception("empty item_name")
         subitems = []
         for name in names:
-            m = re.match(r"^(thread|forum|profile|aquarium):(.+)$", name)
+            m = re.match(r"^(thread|forum|profile|aquarium|journal|guild|"
+                         r"guild_forum|guild_topic):(.+)$", name)
             if not m:
                 raise Exception("Unknown item type in %r (expected "
-                                "thread:/forum:/profile:/aquarium:<path>)" % name)
+                                "thread:/forum:/profile:/aquarium:/journal:/"
+                                "guild:/guild_forum:/guild_topic:<path>)" % name)
             subitems.append({"name": name, "type": m.group(1), "id": m.group(2)})
         item["subitems"] = subitems
         item["item_count"] = len(subitems)
@@ -215,6 +231,17 @@ def _result_summary(d):
     elif d["type"] == "aquarium":
         out["comments_count"] = len(rec.get("comments") or [])
         out["swf_fetched"] = bool(rec.get("swf_path"))
+    elif d["type"] == "journal":
+        out["entries_count"] = len(rec.get("entries") or [])
+        out["images_count"] = len(rec.get("image_paths") or [])
+    elif d["type"] == "guild":
+        out["name"] = rec.get("name")
+        out["forum_ids_discovered"] = len(rec.get("forum_ids") or [])
+        out["images_count"] = len(rec.get("image_paths") or [])
+    elif d["type"] == "guild_forum":
+        out["topics_discovered"] = len(rec.get("topic_ids") or [])
+    elif d["type"] == "guild_topic":
+        out["images_count"] = len(rec.get("image_paths") or [])
     return out
 
 
@@ -223,6 +250,10 @@ ARCHIVE_FN = {
     "forum": gaiacore.archive_forum,
     "profile": gaiacore.archive_profile,
     "aquarium": gaiacore.archive_aquarium,
+    "journal": gaiacore.archive_journal,
+    "guild": gaiacore.archive_guild,
+    "guild_forum": gaiacore.archive_guild_forum,
+    "guild_topic": gaiacore.archive_guild_topic,
 }
 
 
@@ -277,7 +308,9 @@ class ArchiveItem(SimpleTask):
                 # far has tripped this, but every item this pipeline ever
                 # processes is checked anyway, and any real hit is
                 # recorded here as a byproduct of normal operation.
-                if rec.get("login_gate") and sub["type"] in ("forum", "thread", "aquarium"):
+                if rec.get("login_gate") and sub["type"] in (
+                        "forum", "thread", "aquarium", "journal", "guild",
+                        "guild_forum", "guild_topic"):
                     gated_forums.append("%s: %s" % (sub["name"], rec["login_gate"]))
                 done.append({"name": sub["name"], "type": sub["type"], "record": rec})
                 time.sleep(DELAY)
@@ -435,8 +468,10 @@ project = Project(
             <a href="https://tracker.archiveteam.org/gaiaonline/">Leaderboard</a>
         </span>
     </h2>
-    <p>Forum threads, topic listings, and user profiles, via a Googlebot
-    User-Agent (bypassing the guest CAPTCHA wall).</p>
+    <p>Forum threads, topic listings, user profiles, journals, the
+    Aquarium (incl. its Flash movie), and guilds (their own separate
+    forum subsystem), via a Googlebot User-Agent (bypassing the guest
+    CAPTCHA wall).</p>
     """,
 )
 

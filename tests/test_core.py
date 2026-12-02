@@ -326,14 +326,19 @@ def test_archive_forum_success_and_thread_discovery():
 
 def test_archive_profile_success():
     def fake_http_request(url, method="GET", **kw):
+        if "mode=comments" in url:
+            return _fake_response(
+                200, '<html><img src="https://graphics.gaiaonline.com/'
+                    'commenter_avatar.png" />comments ok</html>')
         if "mode=" in url:
             return _fake_response(200, "<html>sub-page ok</html>")
         return _fake_response(200, FAKE_PROFILE_PAGE)
 
     real = gaiacore.http_request
     gaiacore.http_request = fake_http_request
+    tmp = tempfile.mkdtemp()
     try:
-        rec = gaiacore.archive_profile("/profiles/x/1", tempfile.mkdtemp(),
+        rec = gaiacore.archive_profile("/profiles/x/1", tmp,
                                        warc=None, delay=0, log=lambda *_: None)
     finally:
         gaiacore.http_request = real
@@ -341,12 +346,45 @@ def test_archive_profile_success():
     assert rec["has_comments_page"] is True
     assert rec["has_friends_page"] is True
     assert rec["outlinks"] == ["https://example.com/myart"]
+    # The main page's own avatar image, PLUS the comments sub-page's real
+    # embedded commenter-avatar image -- previously only the sub-page's
+    # raw HTML was saved, never the image bytes it references.
+    assert len(rec["image_paths"]) == 2
     print("test_core: archive_profile fetches the main page plus the real "
-          "comments/friends sub-pages, and only scans the About panel "
-          "for outlinks")
+          "comments/friends sub-pages, only scans the About panel for "
+          "outlinks, and also fetches images embedded in the "
+          "comments/friends sub-pages themselves")
 
 
-FAKE_TANK_PAGE = """<html><body>
+FAKE_PROFILE_GENERAL_ERROR_PAGE = (
+    "<html><head><title>General Error | Gaia Online</title></head>"
+    "<body></body></html>")
+
+
+def test_archive_profile_not_found_for_invalid_id():
+    """Confirmed live: /profiles/<id>/ for a nonexistent id ALSO returns a
+    plain HTTP 200 -- a generic "General Error" page, not the clean
+    "no page here"/"error 404" text is_not_found() looks for. Without
+    this, every nonexistent profile id in the entire id space would have
+    been wrongly archived instead of marked not_found."""
+    def fake_http_request(url, method="GET", **kw):
+        return _fake_response(200, FAKE_PROFILE_GENERAL_ERROR_PAGE)
+
+    real = gaiacore.http_request
+    gaiacore.http_request = fake_http_request
+    try:
+        rec = gaiacore.archive_profile("999999999999", tempfile.mkdtemp(),
+                                       warc=None, delay=0, log=lambda *_: None)
+    finally:
+        gaiacore.http_request = real
+    assert rec["status"] == "not_found"
+    print("test_core: archive_profile recognizes the real 'General Error' "
+          "not-found page, not just a 404 status or the generic "
+          "'no page here' text")
+
+
+FAKE_TANK_PAGE = """<html><body id="tank">
+<img class="avatarImage" src="https://a1cdn.gaiaonline.com/dress-up/commenter.gif" />
 <div id="comment_list">
 <li><div class="comment_item_head"></div>
 <div class="comment_item_body">
@@ -357,6 +395,22 @@ FAKE_TANK_PAGE = """<html><body>
 <div class="comment_item_text">NOW check https://example.com/fish</div>
 </div></li>
 </body></html>"""
+
+FAKE_TANK_PAGE_2 = """<html><body id="tank">
+<div id="comment_list">
+<li><div class="comment_item_head"></div>
+<div class="comment_item_body">
+<div class="comment_item_detail">
+<a class="name" href="#">Someone</a>
+<div class="date">2024-08-26</div>
+</div>
+<div class="comment_item_text">page two comment</div>
+</div></li>
+</body></html>"""
+
+FAKE_TANK_PAGE_EMPTY = '<html><body id="tank"><div id="comment_list"></div></body></html>'
+
+FAKE_TANK_INVALID_USER_PAGE = "<html><head><title>Gaia Online</title></head><body>no tank markers here</body></html>"
 
 
 def test_extract_tank_comments():
@@ -375,6 +429,10 @@ def test_archive_aquarium_success():
             return _fake_response(
                 200, b"CWS fake swf bytes",
                 {"Content-Type": "application/x-shockwave-flash"})
+        if url.endswith("/2"):
+            return _fake_response(200, FAKE_TANK_PAGE_2)
+        if url.endswith("/3"):
+            return _fake_response(200, FAKE_TANK_PAGE_EMPTY)
         return _fake_response(200, FAKE_TANK_PAGE)
 
     real = gaiacore.http_request
@@ -386,12 +444,41 @@ def test_archive_aquarium_success():
     finally:
         gaiacore.http_request = real
     assert rec["status"] == "archived"
-    assert len(rec["comments"]) == 1
+    # Both comment pages -- confirmed live that tank comments really do
+    # paginate (unlike a forum/thread's own past-the-end page, a second
+    # tank comment page is real and distinct, not a repeat).
+    assert rec["pages_fetched"] == 2
+    assert len(rec["comments"]) == 2
     assert rec["outlinks"] == ["https://example.com/fish"]
     assert rec["swf_path"] is not None
     assert os.path.exists(rec["swf_path"])
-    print("test_core: archive_aquarium fetches the tank page, its real "
-          "comments, and the shared FishTank.swf movie")
+    # A commenter's avatar thumbnail is a real embedded image on this page
+    # (confirmed live) -- previously not fetched at all, only the SWF was.
+    assert len(rec["image_paths"]) == 1
+    print("test_core: archive_aquarium fetches every comment page, its "
+          "real comments, commenter avatar images, and the shared "
+          "FishTank.swf movie")
+
+
+def test_archive_aquarium_not_found_for_invalid_user():
+    """Confirmed live: /tank/<id>/ returns a plain HTTP 200 for ANY id at
+    all -- an invalid id is served the generic site homepage under the
+    same URL, not a distinct 404. Without checking for the real tank
+    page's own markers, every nonexistent id would be wrongly archived."""
+    def fake_http_request(url, method="GET", **kw):
+        return _fake_response(200, FAKE_TANK_INVALID_USER_PAGE)
+
+    real = gaiacore.http_request
+    gaiacore.http_request = fake_http_request
+    try:
+        rec = gaiacore.archive_aquarium("999999999999", tempfile.mkdtemp(),
+                                        warc=None, delay=0,
+                                        log=lambda *_: None)
+    finally:
+        gaiacore.http_request = real
+    assert rec["status"] == "not_found"
+    print("test_core: archive_aquarium recognizes an invalid user id's "
+          "homepage-fallback response as not_found, not archived")
 
 
 def test_archive_aquarium_login_gate():
@@ -409,6 +496,192 @@ def test_archive_aquarium_login_gate():
     assert rec["login_gate"] is not None
     print("test_core: archive_aquarium detects the same real login gate "
           "as threads/forums/profiles")
+
+
+FAKE_JOURNAL_ARCHIVE_PAGE = """<html><head><title>Archive Listing | Gaia Journals | Gaia Online</title></head><body>
+<a href="/journal/?mode=view&post_id=111&u=42">entry one</a>
+<a href="/journal/?mode=view&post_id=222&u=42">entry two</a>
+</body></html>"""
+
+FAKE_JOURNAL_ENTRY_PAGE = """<html><body>
+<div class="post-headline"></div>
+<div class="post-body postcontent">hello see https://example.com/journal and
+<img src="https://graphics.gaiaonline.com/journalpic.png" /></div>
+<div class="bottom-left"></div>
+</body></html>"""
+
+FAKE_JOURNAL_NOT_FOUND_PAGE = (
+    "<html><head><title>Welcome to Gaia Journals | Gaia Journals | "
+    "Gaia Online</title></head><body></body></html>")
+
+
+def test_archive_journal_success():
+    def fake_http_request(url, method="GET", **kw):
+        if "mode=archive" in url:
+            return _fake_response(200, FAKE_JOURNAL_ARCHIVE_PAGE)
+        return _fake_response(200, FAKE_JOURNAL_ENTRY_PAGE)
+
+    real = gaiacore.http_request
+    gaiacore.http_request = fake_http_request
+    tmp = tempfile.mkdtemp()
+    try:
+        rec = gaiacore.archive_journal("42", tmp, warc=None, delay=0,
+                                       log=lambda *_: None)
+    finally:
+        gaiacore.http_request = real
+    assert rec["status"] == "archived"
+    assert rec["entries"] == ["111", "222"]
+    assert len(rec["image_paths"]) == 2
+    assert rec["outlinks"] == ["https://example.com/journal"]
+    print("test_core: archive_journal discovers every entry via the real "
+          "archive listing and fetches each entry's text and images")
+
+
+def test_archive_journal_not_found():
+    def fake_http_request(url, method="GET", **kw):
+        return _fake_response(200, FAKE_JOURNAL_NOT_FOUND_PAGE)
+
+    real = gaiacore.http_request
+    gaiacore.http_request = fake_http_request
+    try:
+        rec = gaiacore.archive_journal("1", tempfile.mkdtemp(), warc=None,
+                                       delay=0, log=lambda *_: None)
+    finally:
+        gaiacore.http_request = real
+    assert rec["status"] == "not_found"
+    print("test_core: archive_journal recognizes a user with no journal "
+          "(the generic landing page, not the real Archive Listing title)")
+
+
+FAKE_GUILD_HOME_PAGE = """<html><head><title>peasant guild (3 users) | Gaia Guilds | Gaia Online</title></head><body>
+<div id="guilds_forum" class="tab "><a href="/guilds/viewforum.php?f=9001" class="link " >View Forum</a></div>
+<h3 class="guild_name">peasant guild</h3>
+<img src="https://graphics.gaiaonline.com/images/guilds/bnr_default.gif" alt="banner" />
+</body></html>"""
+
+FAKE_GUILD_ROOT_FORUM_PAGE = """<html><head><title>peasant guild | First Page | View Forum | Gaia Online</title></head><body>
+<a href="/guilds/viewforum.php?f=9002">Child Forum</a>
+</body></html>"""
+
+FAKE_GUILD_NOT_FOUND_PAGE = "<html><head><title>Oops! | Gaia Online</title></head><body></body></html>"
+
+FAKE_GUILD_FORUM_PAGE = """<html><head><title>Child Forum | First Page | View Forum | Gaia Online</title></head><body>
+<a href="/guilds/viewtopic.php?t=555">A topic</a>
+<a href="/guilds/viewtopic.php?t=777">Another topic</a>
+</body></html>"""
+
+FAKE_GUILD_FORUM_PAGE_EMPTY = "<html><head><title>Child Forum | Gaia Online</title></head><body>no topics here</body></html>"
+
+FAKE_GUILD_TOPIC_PAGE_1 = """<html><body>
+<a name="900001"></a>
+<div class="speech_bubble say"><div class="top-left"></div><div class="top-right"></div>
+<div class="content postcontent">first post see https://example.com/guildtopic</div>
+<div class="bottom-left"></div><div class="bottom-right"></div><div class="tail"></div></div>
+<img src="https://graphics.gaiaonline.com/guildpost.png" />
+</body></html>"""
+
+FAKE_GUILD_TOPIC_PAGE_EMPTY = "<html><body>no posts</body></html>"
+
+FAKE_GUILD_NOT_FOUND_TOPIC_PAGE = "<html><head><title>Database Error | Gaia Online</title></head><body></body></html>"
+
+
+def test_is_guild_not_found():
+    assert gaiacore.is_guild_not_found(FAKE_GUILD_NOT_FOUND_PAGE)
+    assert gaiacore.is_guild_not_found(FAKE_GUILD_NOT_FOUND_TOPIC_PAGE)
+    assert not gaiacore.is_guild_not_found(FAKE_GUILD_HOME_PAGE)
+    print("test_core: is_guild_not_found recognizes this legacy "
+          "subsystem's several different real not-found page titles")
+
+
+def test_archive_guild_success():
+    def fake_http_request(url, method="GET", **kw):
+        if "id.42" in url and "memberlist" not in url:
+            return _fake_response(200, FAKE_GUILD_HOME_PAGE)
+        if "memberlist" in url:
+            return _fake_response(200, "<html><body>members</body></html>")
+        if "f=9001" in url:
+            return _fake_response(200, FAKE_GUILD_ROOT_FORUM_PAGE)
+        return _fake_response(200, FAKE_GUILD_NOT_FOUND_PAGE)
+
+    real = gaiacore.http_request
+    gaiacore.http_request = fake_http_request
+    tmp = tempfile.mkdtemp()
+    try:
+        rec = gaiacore.archive_guild("42", tmp, warc=None, delay=0,
+                                     log=lambda *_: None)
+    finally:
+        gaiacore.http_request = real
+    assert rec["status"] == "archived"
+    assert rec["name"] == "peasant guild"
+    # The real root forum tab id (9001), found via the home page's own
+    # "View Forum" tab -- NOT the guild id itself (see module docstring:
+    # these are confirmed-live to often differ) -- plus the child forum id
+    # (9002) discovered on that root forum's own page.
+    assert rec["forum_ids"] == ["9001", "9002"]
+    assert len(rec["image_paths"]) == 1
+    print("test_core: archive_guild finds the real root forum id via the "
+          "home page's own tab link (not assumed equal to the guild id), "
+          "and discovers its child forum ids")
+
+
+def test_archive_guild_forum_success():
+    def fake_http_request(url, method="GET", **kw):
+        if "start=0" in url:
+            return _fake_response(200, FAKE_GUILD_FORUM_PAGE)
+        return _fake_response(200, FAKE_GUILD_FORUM_PAGE_EMPTY)
+
+    real = gaiacore.http_request
+    gaiacore.http_request = fake_http_request
+    try:
+        rec = gaiacore.archive_guild_forum("9001", tempfile.mkdtemp(),
+                                           warc=None, delay=0,
+                                           log=lambda *_: None)
+    finally:
+        gaiacore.http_request = real
+    assert rec["status"] == "archived"
+    assert rec["pages_fetched"] == 1
+    assert rec["topic_ids"] == ["555", "777"]
+    print("test_core: archive_guild_forum discovers topic ids and stops "
+          "at the first page with none")
+
+
+def test_archive_guild_topic_success():
+    def fake_http_request(url, method="GET", **kw):
+        if "page=1" in url:
+            return _fake_response(200, FAKE_GUILD_TOPIC_PAGE_1)
+        return _fake_response(200, FAKE_GUILD_TOPIC_PAGE_EMPTY)
+
+    real = gaiacore.http_request
+    gaiacore.http_request = fake_http_request
+    tmp = tempfile.mkdtemp()
+    try:
+        rec = gaiacore.archive_guild_topic("555", tmp, warc=None, delay=0,
+                                           log=lambda *_: None)
+    finally:
+        gaiacore.http_request = real
+    assert rec["status"] == "archived"
+    assert rec["pages_fetched"] == 1
+    assert len(rec["image_paths"]) == 1
+    assert rec["outlinks"] == ["https://example.com/guildtopic"]
+    print("test_core: archive_guild_topic fetches posts and images using "
+          "its own (different-template) post-content extraction")
+
+
+def test_archive_guild_topic_not_found():
+    def fake_http_request(url, method="GET", **kw):
+        return _fake_response(200, FAKE_GUILD_NOT_FOUND_TOPIC_PAGE)
+
+    real = gaiacore.http_request
+    gaiacore.http_request = fake_http_request
+    try:
+        rec = gaiacore.archive_guild_topic("1", tempfile.mkdtemp(),
+                                           warc=None, delay=0,
+                                           log=lambda *_: None)
+    finally:
+        gaiacore.http_request = real
+    assert rec["status"] == "not_found"
+    print("test_core: archive_guild_topic recognizes this subsystem's own "
+          "'Database Error' not-found title")
 
 
 def test_warc_output_shape():
@@ -454,13 +727,22 @@ def main():
     test_archive_thread_login_gate_not_misreported_as_not_found()
     test_extract_tank_comments()
     test_archive_aquarium_success()
+    test_archive_aquarium_not_found_for_invalid_user()
     test_archive_aquarium_login_gate()
+    test_archive_journal_success()
+    test_archive_journal_not_found()
+    test_is_guild_not_found()
+    test_archive_guild_success()
+    test_archive_guild_forum_success()
+    test_archive_guild_topic_success()
+    test_archive_guild_topic_not_found()
     test_archive_thread_accepts_bare_id()
     test_archive_thread_success()
     test_archive_thread_not_found()
     test_archive_thread_page_cap()
     test_archive_forum_success_and_thread_discovery()
     test_archive_profile_success()
+    test_archive_profile_not_found_for_invalid_id()
     test_warc_output_shape()
     print("test_core: all assertions passed")
 
