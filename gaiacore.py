@@ -431,6 +431,25 @@ def fetch_image(url, out_dir, out_name, warc, log, seen_images=None):
 MAX_PAGES_PER_ITEM = 2000   # see archive_thread's docstring
 
 
+# A real, serious bug this project's own byte-size-estimation work found:
+# `t\.<tid>_\d+` (the original post-marker pattern) also matches a page's
+# own "show all images" link, e.g. `t.51706750_736/?showImagesAll=1` --
+# which embeds the current OFFSET, not a real post number, and is present
+# on every single page including ones genuinely past the thread's real
+# end. Confirmed live on a real, randomly-sampled thread (id 51706750, a
+# genuine 2-post thread): the old pattern kept finding a "new" marker on
+# every page purely from this link changing with the offset, so the
+# walker never detected the true end and ran all the way to `max_pages`
+# every time, re-fetching the exact same 2 posts (and their already-
+# deduped images) hundreds of times over. `Post: <tid>_<n> created on` is
+# the real per-post marker (confirmed to appear only in each post's own
+# "post-directlink" title attribute, never in a page-offset-bearing
+# control link) and is what the thread/forum corpus-size estimates in
+# this project's README/SUBMISSION.md were recomputed against after this
+# fix, not the original (much larger, and wrong) ones.
+POST_MARKER_TEMPLATE = r"Post:\s*%s_(\d+)\s*created on"
+
+
 def archive_thread(thread_path, out_dir, warc=None, delay=0.0, log=print,
                    seen_images=None, max_pages=MAX_PAGES_PER_ITEM):
     """Archive every page of one thread's posts. `thread_path` can be
@@ -480,7 +499,7 @@ def archive_thread(thread_path, out_dir, warc=None, delay=0.0, log=print,
 
     offset = 1
     all_texts = []
-    page_htmls = []
+    last_post_ids = None
     hit_page_cap = False
     while True:
         if rec["pages_fetched"] >= max_pages:
@@ -510,19 +529,20 @@ def archive_thread(thread_path, out_dir, warc=None, delay=0.0, log=print,
         if status != 200:
             break
         # Checked BEFORE counting this page as fetched or doing any of its
-        # image/outlink work: a page with zero of this thread's own post
-        # markers is past the real end (or, for offset 1, truly empty),
-        # not a real page that happens to be the last one -- counting it
-        # anyway was a real off-by-one this project's own tests caught.
-        post_markers = len(set(re.findall(r't\.%s_\d+' % tid, text)))
-        if post_markers == 0:
+        # image/outlink work. Compared as a SET of real post ids, not raw
+        # page text (a real, serious bug this project's own byte-size-
+        # estimation work found: a page's own "show all images" link
+        # embeds the current OFFSET, so two genuinely-identical "padded"
+        # past-the-end pages are NOT byte-identical -- a raw text == text
+        # comparison never caught them, so the walker ran all the way to
+        # `max_pages` on short threads, re-fetching the same few posts
+        # hundreds of times. A page with zero real post ids, or the exact
+        # same set as the page before it, is past the real end.
+        post_ids = frozenset(re.findall(POST_MARKER_TEMPLATE % tid, text))
+        if not post_ids or post_ids == last_post_ids:
             break
-        if page_htmls and text == page_htmls[-1]:
-            # Gaia pads any past-the-end offset with the last real page
-            # repeated verbatim, rather than erroring or emptying out.
-            break
+        last_post_ids = post_ids
         rec["pages_fetched"] += 1
-        page_htmls.append(text)
         all_texts.extend(extract_message_texts(text))
 
         for img_url in extract_image_urls(text):
@@ -584,7 +604,7 @@ def archive_forum(forum_path, out_dir, warc=None, delay=0.0, log=print,
 
     offset = 1
     all_texts = []
-    page_htmls = []
+    last_thread_paths = None
     hit_page_cap = False
     while True:
         if rec["pages_fetched"] >= max_pages:
@@ -616,17 +636,23 @@ def archive_forum(forum_path, out_dir, warc=None, delay=0.0, log=print,
         # counted as a real fetched page.
         if "No topics available" in text:
             break
-        if page_htmls and text == page_htmls[-1]:
+        # Compared as the SET of thread paths actually found on the page,
+        # not raw page text -- see archive_thread's POST_MARKER_TEMPLATE
+        # docstring for the real bug (a self-referential control link
+        # slipping a cosmetically-different "padded" page past a raw
+        # text==text check) this same precaution guards against here too.
+        thread_paths_here = frozenset(m2.group(1)
+                                      for m2 in THREAD_LINK_RE.finditer(text))
+        if not thread_paths_here or thread_paths_here == last_thread_paths:
             break
+        last_thread_paths = thread_paths_here
         rec["pages_fetched"] += 1
-        page_htmls.append(text)
         # Not scanned for outlinks: a topic listing is just titles/links in
         # a table, no free-text post content -- see extract_message_texts'
         # docstring for why a whole-page scan would be the wrong thing to
         # do anyway. Real outlinks live in the threads themselves.
 
-        for m2 in THREAD_LINK_RE.finditer(text):
-            p = m2.group(1)
+        for p in thread_paths_here:
             if p not in rec["thread_paths"]:
                 rec["thread_paths"].append(p)
 
@@ -829,7 +855,7 @@ def archive_aquarium(user_id, out_dir, warc=None, delay=0.0, log=print,
         return rec
 
     all_comment_texts = []
-    page_htmls = []
+    last_comment_ids = None
     page = 1
     hit_page_cap = False
     while True:
@@ -846,10 +872,15 @@ def archive_aquarium(user_id, out_dir, warc=None, delay=0.0, log=print,
         comments_here = extract_tank_comments(text)
         if not comments_here:
             break
-        if page_htmls and text == page_htmls[-1]:
+        # Compared as the SET of real comments (author+date+text), not raw
+        # page text -- see archive_thread's POST_MARKER_TEMPLATE docstring
+        # for the real bug this same precaution guards against here too.
+        comment_ids = frozenset((c["author"], c["date"], c["text"])
+                               for c in comments_here)
+        if comment_ids == last_comment_ids:
             break
+        last_comment_ids = comment_ids
         rec["pages_fetched"] += 1
-        page_htmls.append(text)
         rec["comments"].extend(comments_here)
         all_comment_texts.extend(c["text"] for c in comments_here)
         for img_url in extract_image_urls(text):
@@ -1125,7 +1156,7 @@ def archive_guild_forum(fid, out_dir, warc=None, delay=0.0, log=print,
           "topic_ids": [], "pages_fetched": 0, "page_url": None}
 
     offset = 0
-    page_htmls = []
+    last_topic_ids = None
     hit_page_cap = False
     while True:
         if rec["pages_fetched"] >= max_pages:
@@ -1149,13 +1180,14 @@ def archive_guild_forum(fid, out_dir, warc=None, delay=0.0, log=print,
             return rec
         if status != 200:
             break
-        topic_ids_here = GUILD_TOPIC_LINK_RE.findall(text)
-        if not topic_ids_here:
+        # Compared as a SET of real topic ids, not raw page text -- see
+        # archive_thread's POST_MARKER_TEMPLATE docstring for the real bug
+        # this same precaution guards against here too.
+        topic_ids_here = frozenset(GUILD_TOPIC_LINK_RE.findall(text))
+        if not topic_ids_here or topic_ids_here == last_topic_ids:
             break
-        if page_htmls and text == page_htmls[-1]:
-            break
+        last_topic_ids = topic_ids_here
         rec["pages_fetched"] += 1
-        page_htmls.append(text)
         for tid in topic_ids_here:
             if tid not in rec["topic_ids"]:
                 rec["topic_ids"].append(tid)
@@ -1186,7 +1218,7 @@ def archive_guild_topic(tid, out_dir, warc=None, delay=0.0, log=print,
 
     page = 1
     all_texts = []
-    page_htmls = []
+    last_post_ids = None
     hit_page_cap = False
     while True:
         if rec["pages_fetched"] >= max_pages:
@@ -1210,13 +1242,17 @@ def archive_guild_topic(tid, out_dir, warc=None, delay=0.0, log=print,
             return rec
         if status != 200:
             break
-        post_markers = len(set(GUILD_POST_MARKER_RE.findall(text)))
-        if post_markers == 0:
+        # Compared as a SET of real post ids, not raw page text -- see
+        # archive_thread's POST_MARKER_TEMPLATE docstring for the real bug
+        # (a page's own self-referential control link slipping a
+        # cosmetically-different "padded" page past a raw text==text
+        # check) this same, cheaper-to-apply-than-to-skip precaution
+        # guards against here too.
+        post_ids = frozenset(GUILD_POST_MARKER_RE.findall(text))
+        if not post_ids or post_ids == last_post_ids:
             break
-        if page_htmls and text == page_htmls[-1]:
-            break
+        last_post_ids = post_ids
         rec["pages_fetched"] += 1
-        page_htmls.append(text)
         all_texts.extend(extract_guild_post_texts(text))
 
         for img_url in extract_image_urls(text):

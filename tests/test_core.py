@@ -11,11 +11,11 @@ from warcutil import WarcWriter
 
 FAKE_THREAD_PAGE_1 = """<html><body>
 <div class="message"><div class="messagecontent clearfix">
-<div class="post-directlink"><a href="/forum/x/y/t.555_1/#1">Post: 555_1</a></div>
+<div class="post-directlink"><a href="/forum/x/y/t.555_1/#1" title="Post: 555_1 created on Fri">Post: 555_1</a></div>
 <div class="content">First post see https://example.com/ref and [img]http://i97.photobucket.com/weird url.jpg[/img]</div>
 </div></div></div>
 <div class="message"><div class="messagecontent clearfix">
-<div class="post-directlink"><a href="/forum/x/y/t.555_2/#2">Post: 555_2</a></div>
+<div class="post-directlink"><a href="/forum/x/y/t.555_2/#2" title="Post: 555_2 created on Fri">Post: 555_2</a></div>
 <div class="content">Second post</div>
 </div></div></div>
 <img src="https://graphics.gaiaonline.com/avatar1.png" />
@@ -25,7 +25,7 @@ FAKE_THREAD_PAGE_1 = """<html><body>
 # must produce a WARC `revisit` record, not a silent second download.
 FAKE_THREAD_PAGE_2 = """<html><body>
 <div class="message"><div class="messagecontent clearfix">
-<div class="post-directlink"><a href="/forum/x/y/t.555_16/#16">Post: 555_16</a></div>
+<div class="post-directlink"><a href="/forum/x/y/t.555_16/#16" title="Post: 555_16 created on Fri">Post: 555_16</a></div>
 <div class="content">Sixteenth post, same poster</div>
 </div></div></div>
 <img src="https://graphics.gaiaonline.com/avatar1.png" />
@@ -262,6 +262,37 @@ def test_archive_thread_success():
           "that empty page as fetched")
 
 
+def test_archive_thread_stops_on_same_post_ids_despite_cosmetic_differences():
+    """A real, confirmed bug: a page's own "show all images" link embeds
+    the current OFFSET, so a genuinely-identical "padded" past-the-end
+    page is NOT byte-identical to the one before it -- a raw text
+    comparison never caught this, so a short real thread (confirmed live,
+    id 51706750, truly 2 posts) ran all the way to max_pages, re-fetching
+    the same 2 posts hundreds of times. Comparing the real post-id SET
+    catches it regardless of what else differs on the page."""
+    def fake_http_request(url, method="GET", **kw):
+        offset = int(url.rstrip("/").rsplit("_", 1)[-1])
+        # Same two real posts every time, but a cosmetically different
+        # page each call (the "offset" embedded elsewhere, like the real
+        # show-all-images link) -- this must NOT look like a new page.
+        page = FAKE_THREAD_PAGE_1 + ("<!-- offset=%d -->" % offset)
+        return _fake_response(200, page)
+
+    real = gaiacore.http_request
+    gaiacore.http_request = fake_http_request
+    try:
+        rec = gaiacore.archive_thread("/forum/x/y/t.555", tempfile.mkdtemp(),
+                                      warc=None, delay=0, log=lambda *_: None,
+                                      max_pages=50)
+    finally:
+        gaiacore.http_request = real
+    assert rec["status"] == "archived"
+    assert rec["pages_fetched"] == 1
+    print("test_core: archive_thread stops on the real post-id set "
+          "repeating, not a raw text comparison a cosmetically-varying "
+          "'padded' page can slip past")
+
+
 def test_archive_thread_not_found():
     def fake_http_request(url, method="GET", **kw):
         return _fake_response(200, FAKE_NOT_FOUND)
@@ -282,10 +313,17 @@ def test_archive_thread_page_cap():
 
     def fake_http_request(url, method="GET", **kw):
         calls.append(url)
-        # Distinct content per call (a thread that genuinely never ends) --
-        # identical content would trip the duplicate-page stop instead of
-        # the page cap this test means to exercise.
-        return _fake_response(200, FAKE_THREAD_PAGE_1 + "<!-- %d -->" % len(calls))
+        # Genuinely NEW real post ids every call (a thread that genuinely
+        # never ends) -- merely-cosmetically-different content with the
+        # SAME real post ids (e.g. only a trailing HTML comment differing)
+        # must trip the same-post-ids stop instead, not reach the page cap
+        # this test means to exercise: see POST_MARKER_TEMPLATE's docstring
+        # for the real bug this distinction was added to fix.
+        n = len(calls)
+        page = ('<html><body><div class="post-directlink">'
+               '<a title="Post: 555_%d created on Fri">Post: 555_%d</a>'
+               '</div></body></html>' % (n, n))
+        return _fake_response(200, page)
 
     real = gaiacore.http_request
     gaiacore.http_request = fake_http_request
@@ -316,10 +354,13 @@ def test_archive_forum_success_and_thread_discovery():
     finally:
         gaiacore.http_request = real
     assert rec["status"] == "archived"
-    assert rec["thread_paths"] == [
+    # Order within one page isn't guaranteed (discovered via a set, to
+    # make the past-the-end-page check robust -- see POST_MARKER_TEMPLATE's
+    # docstring), only which paths are found.
+    assert set(rec["thread_paths"]) == {
         "/forum/some-forum/topic-one/t.111",
         "/forum/some-forum/topic-two/t.222",
-    ]
+    }
     print("test_core: archive_forum discovers thread paths from its "
           "topic listing and stops at 'No topics available'")
 
@@ -738,6 +779,7 @@ def main():
     test_archive_guild_topic_not_found()
     test_archive_thread_accepts_bare_id()
     test_archive_thread_success()
+    test_archive_thread_stops_on_same_post_ids_despite_cosmetic_differences()
     test_archive_thread_not_found()
     test_archive_thread_page_cap()
     test_archive_forum_success_and_thread_discovery()
