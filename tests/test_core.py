@@ -681,7 +681,10 @@ def test_archive_guild_forum_success():
         gaiacore.http_request = real
     assert rec["status"] == "archived"
     assert rec["pages_fetched"] == 1
-    assert rec["topic_ids"] == ["555", "777"]
+    # Order isn't guaranteed (discovered via a set, to make the past-the-
+    # end-page check robust -- see POST_MARKER_TEMPLATE's docstring), only
+    # which topic ids are found.
+    assert set(rec["topic_ids"]) == {"555", "777"}
     print("test_core: archive_guild_forum discovers topic ids and stops "
           "at the first page with none")
 
