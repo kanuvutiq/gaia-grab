@@ -84,6 +84,19 @@ def test_extract_outlinks_from_message_texts_only():
           "don't leak in as broken outlinks")
 
 
+def test_extract_outlinks_survives_an_unparseable_url_shaped_string():
+    """A real, confirmed live crash found on this warrior family's
+    newsmth-grab sibling: some real free text produces a URL-shaped
+    substring urlsplit() raises ValueError on ('Invalid IPv6 URL')
+    instead of just finding no hostname -- this must never abort
+    extraction of the other, real outlinks in the same text."""
+    outlinks = gaiacore.extract_outlinks(
+        ["bad http://example.com·[FROM: 1.2.3.4] but good https://real.example/x"])
+    assert outlinks == ["https://real.example/x"]
+    print("test_core: extract_outlinks skips a URL-shaped string urlsplit "
+          "can't parse, instead of crashing the whole extraction")
+
+
 def test_extract_about_text():
     about = gaiacore.extract_about_text(FAKE_PROFILE_PAGE)
     assert "I like" in about
@@ -831,6 +844,7 @@ def test_warc_output_shape():
 def main():
     test_extract_message_texts_isolates_post_bodies()
     test_extract_outlinks_from_message_texts_only()
+    test_extract_outlinks_survives_an_unparseable_url_shaped_string()
     test_extract_about_text()
     test_extract_image_urls_catches_leaked_bbcode()
     test_fetch_image_falls_back_to_wayback_machine()
