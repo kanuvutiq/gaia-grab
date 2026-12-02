@@ -163,11 +163,27 @@ run against this project, live, end to end** -- the same standard this
 warrior's bowlroll.net/tstorage.info/Tieba siblings' SUBMISSION.md
 documents, reusing the exact same mock-Warrior-HQ/mock-tracker/real-rsync-
 daemon harness. Only those AT-infrastructure endpoints were mocked; the
-live gaiaonline.com site was left completely untouched. Result:
-registered, installed, archived a real thread and a real forum listing,
-uploaded a valid WARC via the real rsync daemon under the correct naming
-convention, got a tracker `done` confirmation. The WARC passes
-`warcio check`.
+live gaiaonline.com site was left completely untouched. Run against the
+current code (commit `e7f4cd0`, after the signature/Wayback fix in §2b),
+covering all three item types including the new `aquarium:<id>`:
+registered, installed, archived a real thread (`thread:63749529` -- the
+same thread §2b's real recovered-imgur-gif example comes from, confirmed
+in the output WARC), a real forum listing (`forum:1572`), and a real
+Aquarium tank + its live `FishTank.swf` (`aquarium:35000`), uploaded three
+valid WARCs via the real rsync daemon under the correct naming convention,
+all three parse cleanly end to end. (`MAX_PAGES_PER_ITEM` was temporarily
+lowered to 2 in this disposable test clone only, purely so the run
+finishes in minutes rather than however long `thread:63749529`'s real,
+much longer page count would take -- not a change to the pushed code. The
+real page-walking logic, including the cap itself, is exercised
+separately and in depth by `tests/test_core.py`'s
+`test_archive_thread_page_cap`, plus the live, uncapped
+`archive_thread()`/`fetch_image()` calls made directly against the site
+during this round's development, e.g. the Wayback-recovery test in §2b.)
+Each uploaded WARC's own `_data.txt` manifest confirms `archived: 1,
+failed: 0` and the expected per-item summary (`images_count: 14` for the
+thread, `threads_discovered: 79` for the forum, `swf_fetched: true` for
+the aquarium).
 
 ## 5. Real bugs found and fixed during this round of testing
 
