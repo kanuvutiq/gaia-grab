@@ -235,7 +235,7 @@ def _result_summary(d):
         out["entries_count"] = len(rec.get("entries") or [])
         out["images_count"] = len(rec.get("image_paths") or [])
     elif d["type"] == "guild":
-        out["name"] = rec.get("name")
+        out["guild_name"] = rec.get("name")
         out["forum_ids_discovered"] = len(rec.get("forum_ids") or [])
         out["images_count"] = len(rec.get("image_paths") or [])
     elif d["type"] == "guild_forum":

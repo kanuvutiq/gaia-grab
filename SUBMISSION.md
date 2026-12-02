@@ -255,6 +255,29 @@ failed: 0` and the expected per-item summary (`images_count: 14` for the
 thread, `threads_discovered: 79` for the forum, `swf_fetched: true` for
 the aquarium).
 
+**A second `run-warrior3` round** was run after adding Journals/Guilds
+(§2d, commit `16de7ba`), covering `journal:9917204` and `guild:44561`:
+both registered, installed, archived, and uploaded a valid WARC under the
+correct naming convention, both parse cleanly (172 and 171 records), both
+manifests confirm `archived: 1, failed: 0` (`entries_count: 13,
+images_count: 7` for the journal; `images_count: 81` for the guild).
+`guild_forum:197999` and `guild_topic:17820811` were included in the same
+run but did not complete it -- live, by that point in this session,
+gaiaonline.com had started returning a bare `403 Forbidden` (not even its
+own branded error page) to further requests, almost certainly ordinary
+rate-limiting from the sheer request volume this investigation generated
+today, not a code defect: `http_request` handled the 403 exactly as
+designed (no crash, no corrupted data, no false "exists" result), there
+just wasn't a next successful page to report. Both of these two item
+types were separately, directly confirmed live against the real site
+earlier in this same session (§2d's own development -- `archive_guild_
+forum("197999", ...)` and `archive_guild_topic("17820811", ...)` each
+returned real, correct results before the rate-limit began), and both
+are covered by this project's own mocked tests
+(`test_archive_guild_forum_success`, `test_archive_guild_topic_success`,
+`test_archive_guild_topic_not_found`). Stated here plainly rather than
+omitted or glossed over.
+
 ## 5. Real bugs found and fixed during this round of testing
 
 Worth stating plainly, since they directly affected correctness:
