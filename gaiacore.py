@@ -249,6 +249,45 @@ def write_outlinks_sidecar(page_url, outlinks, out_dir, name_prefix, warc):
                           "text/plain")
 
 
+import ipaddress as _ipaddress
+import socket as _socket
+
+
+def _is_reserved_ip(ip_str):
+    try:
+        addr = _ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    if getattr(addr, "ipv4_mapped", None):
+        addr = addr.ipv4_mapped
+    return (addr.is_private or addr.is_loopback or addr.is_link_local
+            or addr.is_multicast or addr.is_reserved or addr.is_unspecified)
+
+
+def _check_public_url(url):
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Unsupported URL scheme or host: %r" % url)
+    host = parsed.hostname
+    if host.lower() in ("localhost", "localhost.localdomain") or host.lower().endswith(".local"):
+        raise ValueError("Blocked reserved host: %s" % host)
+    try:
+        _ipaddress.ip_address(host)
+        if _is_reserved_ip(host):
+            raise ValueError("Blocked reserved IP: %s" % host)
+        return
+    except ValueError as exc:
+        if "Blocked reserved" in str(exc):
+            raise
+    try:
+        for res in _socket.getaddrinfo(host, None):
+            ip = res[4][0]
+            if _is_reserved_ip(ip):
+                raise ValueError("Blocked reserved IP %s for %s" % (ip, host))
+    except _socket.gaierror:
+        pass
+
+
 def http_request(url, method="GET", data=None, headers=None, retries=4,
                  timeout=60, backoff=3.0):
     """Returns (status, body_bytes, headers_dict). Same WARC-provenance
@@ -268,6 +307,7 @@ def http_request(url, method="GET", data=None, headers=None, retries=4,
     request_headers = ([("Host", parsed.netloc)] + list(hdrs.items())
                        + [("Accept-Encoding", "identity"), ("Connection", "close")])
 
+    _check_public_url(url)
     last_exc = None
     for attempt in range(retries):
         try:
@@ -410,6 +450,7 @@ def fetch_image(url, out_dir, out_name, warc, log, seen_images=None):
     safe_path = urllib.parse.quote(parsed.path, safe="/%")
     url = urllib.parse.urlunsplit(
         (parsed.scheme, parsed.netloc, safe_path, parsed.query, parsed.fragment))
+    _check_public_url(url)
     if seen_images is not None and url in seen_images:
         prior = seen_images[url]
         if warc:

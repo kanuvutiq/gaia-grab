@@ -874,5 +874,18 @@ def main():
     print("test_core: all assertions passed")
 
 
+
+
+def test_ssrf_blocks_reserved_ips():
+    for bad_url in ("http://127.0.0.1/x.png", "http://169.254.169.254/latest/meta-data/",
+                    "http://192.168.1.1/a.png", "http://localhost/img.jpg"):
+        try:
+            gaiacore._check_public_url(bad_url)
+            raise AssertionError("SSRF allowed: %s" % bad_url)
+        except ValueError:
+            pass
+    print("test_core: SSRF guard blocks reserved IPs and localhost")
+
 if __name__ == "__main__":
+    test_ssrf_blocks_reserved_ips()
     main()
