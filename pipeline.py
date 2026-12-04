@@ -101,7 +101,7 @@ VERSION = "20261202.01"
 USER_AGENT = gaiacore.UA
 OPERATOR = "Archive Team"
 TRACKER_ID = "gaiaonline"
-TRACKER_HOST = "v1.api.tracker.archiveteam.org"
+TRACKER_HOST = "legacy-api.arpa.li"
 MULTI_ITEM_SIZE = 10   # a single thread can be thousands of posts across
                       # hundreds of pages; a smaller batch than a plain
                       # single-page-per-item project keeps one WARC's run
@@ -275,10 +275,11 @@ class ArchiveItem(SimpleTask):
                           extra_fields={
                               "operator": OPERATOR,
                               "http-header-user-agent": USER_AGENT,
-                              "gaia-dld-script-version": VERSION,
-                              "gaia-item":
+                              "x-wget-at-project-version": VERSION,
+                              "x-wget-at-project-name": TRACKER_ID,
+                              "x-wget-at-project-item-name":
                                   item["item_name"].replace("\0", " ")[:200],
-                              "gaia-item-count": str(item["item_count"]),
+                              "x-wget-at-project-item-count": str(item["item_count"]),
                               "archiver": SOFTWARE,
                           })
         started = time.time()
